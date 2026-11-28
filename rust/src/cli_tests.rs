@@ -1,0 +1,399 @@
+use super::*;
+use std::{
+    collections::VecDeque,
+    process::{Command, Stdio},
+};
+
+struct Temp(PathBuf);
+impl Temp {
+    fn new() -> Self {
+        Self(env::temp_dir().join(format!("straps-cli-test-{}", random(16).unwrap())))
+    }
+}
+impl Drop for Temp {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn pairings() -> (Pairing, Pairing) {
+    let value = provision("https://example.com", "127.0.0.1:8080").unwrap();
+    (
+        serde_json::from_value(value["editor"].clone()).unwrap(),
+        serde_json::from_value(value["app"].clone()).unwrap(),
+    )
+}
+
+fn check(name: &str, value: bool) {
+    let inverted = env::var("STRAPS_CLI_INVERT").ok().as_deref() == Some(name);
+    assert!(value != inverted, "{name}");
+}
+
+struct Fake {
+    heads: VecDeque<Head>,
+    puts: Vec<(String, String)>,
+    fail_put: bool,
+    fail_ack: bool,
+    store: PathBuf,
+    ack_attempts: usize,
+    committed_before_ack: bool,
+}
+impl Fake {
+    fn new(store: &Store) -> Self {
+        Self {
+            heads: VecDeque::new(),
+            puts: vec![],
+            fail_put: false,
+            fail_ack: false,
+            store: store.dir.clone(),
+            ack_attempts: 0,
+            committed_before_ack: true,
+        }
+    }
+}
+impl Relay for Fake {
+    fn put(&mut self, value: &Pending) -> Result<()> {
+        self.puts.push((value.id.clone(), value.envelope.clone()));
+        if self.fail_put {
+            Err("test send failure".into())
+        } else {
+            Ok(())
+        }
+    }
+    fn peek(&mut self) -> Result<Option<Head>> {
+        Ok(self.heads.front().map(|h| Head {
+            id: h.id.clone(),
+            ack: h.ack.clone(),
+            envelope: h.envelope.clone(),
+        }))
+    }
+    fn ack(&mut self, _: &str) -> Result<()> {
+        self.ack_attempts += 1;
+        let state: State = serde_json::from_slice(&fs::read(self.store.join("state.json"))?)?;
+        self.committed_before_ack &= state
+            .inbox
+            .iter()
+            .any(|m| m.id == self.heads.front().unwrap().id);
+        if self.fail_ack {
+            return Err("test ack failure".into());
+        }
+        self.heads.pop_front();
+        Ok(())
+    }
+}
+
+#[test]
+fn lifecycle() {
+    let temp = Temp::new();
+    let store = Store::open(&temp.0).unwrap();
+    let (editor, app) = pairings();
+    store.init(editor.clone()).unwrap();
+    let mut state = store.load().unwrap();
+    check("no-overwrite", store.init(app.clone()).is_err());
+    check(
+        "directory-private",
+        fs::metadata(&temp.0).unwrap().mode() & 0o077 == 0,
+    );
+    check(
+        "file-private",
+        fs::metadata(temp.0.join("state.json")).unwrap().mode() & 0o077 == 0,
+    );
+    let payload = Payload {
+        text: "message".into(),
+        reply_to: Some("a".repeat(32)),
+    };
+    reserve(&store, &mut state, &payload).unwrap();
+    check(
+        "reservation-durable",
+        store.load().unwrap().reservations == 1,
+    );
+    let mut fake = Fake::new(&store);
+    fake.fail_put = true;
+    check(
+        "send-failure",
+        retry(&store, &mut state, &mut fake).is_err(),
+    );
+    state = store.load().unwrap();
+    check("pending-durable", state.pending.len() == 1);
+    fake.fail_put = false;
+    retry(&store, &mut state, &mut fake).unwrap();
+    check(
+        "exact-retry",
+        fake.puts.len() == 2 && fake.puts[0] == fake.puts[1],
+    );
+    check("pending-removed", store.load().unwrap().pending.is_empty());
+    let received = decode(
+        &key_from_hex(&app.receive.key).unwrap(),
+        &app.context(&fake.puts[0].0, false),
+        &fake.puts[0].1,
+    )
+    .unwrap();
+    check("payload", received == payload);
+    state.reservations = LIMIT;
+    check(
+        "reservation-limit",
+        reserve(&store, &mut state, &payload).is_err(),
+    );
+    state.reservations = 0;
+    let oversized = Payload {
+        text: "\0".repeat(8192),
+        reply_to: None,
+    };
+    check(
+        "encode-failure",
+        reserve(&store, &mut state, &oversized).is_err(),
+    );
+    check(
+        "consumed-before-encrypt",
+        store.load().unwrap().reservations == 1 && state.pending.is_empty(),
+    );
+    let id = "b".repeat(32);
+    let envelope = encode(
+        &key_from_hex(&app.send.key).unwrap(),
+        &app.context(&id, true),
+        &payload,
+    )
+    .unwrap();
+    fake.heads.push_back(Head {
+        id: id.clone(),
+        ack: "c".repeat(32),
+        envelope,
+    });
+    fake.fail_ack = true;
+    check(
+        "ack-failure",
+        receive(&store, &mut state, &mut fake).is_err(),
+    );
+    check(
+        "commit-before-ack",
+        fake.committed_before_ack && store.load().unwrap().inbox.len() == 1,
+    );
+    state = store.load().unwrap();
+    fake.fail_ack = false;
+    receive(&store, &mut state, &mut fake).unwrap();
+    check(
+        "dedup",
+        store.load().unwrap().inbox.len() == 1 && fake.heads.is_empty(),
+    );
+    let envelope = encode(
+        &key_from_hex(&app.send.key).unwrap(),
+        &app.context(&id, true),
+        &payload,
+    )
+    .unwrap();
+    fake.heads.push_back(Head {
+        id: "d".repeat(32),
+        ack: "c".repeat(32),
+        envelope,
+    });
+    check(
+        "id-mismatch",
+        receive(&store, &mut state, &mut fake).is_err(),
+    );
+    check(
+        "invalid-left-queued",
+        fake.heads.len() == 1 && state.inbox.len() == 1,
+    );
+    fake.heads.front_mut().unwrap().envelope = "invalid".into();
+    check(
+        "invalid-envelope",
+        receive(&store, &mut state, &mut fake).is_err(),
+    );
+    check("https-origin", origin("http://example.com").is_err());
+    check(
+        "canonical-origin",
+        origin("https://example.com/").is_err()
+            && origin("https://EXAMPLE.com").is_err()
+            && origin("https://u:p@example.com").is_err(),
+    );
+    let provisioned = provision("https://example.com", "127.0.0.1:8080").unwrap();
+    check(
+        "provision-digest",
+        provisioned["relay"]["routes"][0]["send_sha256"]
+            == hex(&sha256(
+                &key_from_hex(provisioned["editor"]["send"]["token"].as_str().unwrap()).unwrap(),
+            )),
+    );
+    check(
+        "provision-independent",
+        editor.send.key != editor.receive.key && editor.send.token != app.receive.token,
+    );
+}
+
+#[test]
+fn parses_decimal_offsets() {
+    check(
+        "offset-decimal",
+        inbox_offset("016").is_ok_and(|value| value == 16),
+    );
+    check(
+        "offset-nondigits",
+        ["", "+1", "-1", " 1", "1 ", "1.0", "١"]
+            .into_iter()
+            .all(|value| inbox_offset(value).is_err()),
+    );
+    check(
+        "offset-overflow",
+        inbox_offset(&format!("{}0", usize::MAX)).is_err(),
+    );
+}
+#[test]
+fn inbox_pages_preserve_replay_history() {
+    let temp = Temp::new();
+    let store = Store::open(&temp.0).unwrap();
+    let (editor, app) = pairings();
+    store.init(editor).unwrap();
+    let mut state = store.load().unwrap();
+    let mut fake = Fake::new(&store);
+    let text = "\0".repeat(MAX_TEXT - 128) + &"a".repeat(128);
+    let payload = Payload {
+        text,
+        reply_to: Some("c".repeat(32)),
+    };
+    let head = |number: u32| {
+        let id = format!("{number:032x}");
+        let envelope = encode(
+            &key_from_hex(&app.send.key).unwrap(),
+            &app.context(&id, true),
+            &payload,
+        )
+        .unwrap();
+        Head {
+            id,
+            ack: "d".repeat(32),
+            envelope,
+        }
+    };
+    fake.heads.extend((0..19).map(head));
+    let newest = receive(&store, &mut state, &mut fake).unwrap();
+    let page = newest.as_array().unwrap();
+    check("receive-page-size", page.len() == 16);
+    check(
+        "receive-page-order",
+        page.iter()
+            .map(|entry| entry["id"].as_str().unwrap().to_owned())
+            .eq((3..19).rev().map(|number| format!("{number:032x}"))),
+    );
+    check(
+        "receive-page-escapes",
+        newest.to_string().len() + 1 < 1 << 20,
+    );
+    state = store.load().unwrap();
+    check("inbox-first-page", inbox_page(&state, 0).unwrap() == newest);
+    let older = inbox_page(&state, 16).unwrap();
+    check(
+        "inbox-older-page",
+        older
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["id"].as_str().unwrap().to_owned())
+            .eq((0..3).rev().map(|number| format!("{number:032x}"))),
+    );
+    check(
+        "inbox-past-end",
+        inbox_page(&state, 20).unwrap() == serde_json::json!([]),
+    );
+    fake.heads.push_back(head(0));
+    let after_replay = receive(&store, &mut state, &mut fake).unwrap();
+    check(
+        "inbox-old-replay",
+        after_replay == newest && fake.heads.is_empty() && store.load().unwrap().inbox.len() == 19,
+    );
+    let moved = Temp::new();
+    fs::rename(&store.dir, &moved.0).unwrap();
+    fake.heads.push_back(head(0));
+    let attempts_before_sync_failure = fake.ack_attempts;
+    check(
+        "duplicate-sync-failure",
+        receive(&store, &mut state, &mut fake).is_err()
+            && fake.ack_attempts == attempts_before_sync_failure,
+    );
+}
+
+#[test]
+fn counterfactuals() {
+    if env::var_os("STRAPS_CLI_INVERT").is_some() {
+        return;
+    }
+    for (test, name) in [
+        "no-overwrite",
+        "directory-private",
+        "file-private",
+        "reservation-durable",
+        "send-failure",
+        "pending-durable",
+        "exact-retry",
+        "pending-removed",
+        "payload",
+        "reservation-limit",
+        "encode-failure",
+        "consumed-before-encrypt",
+        "ack-failure",
+        "commit-before-ack",
+        "dedup",
+        "id-mismatch",
+        "invalid-left-queued",
+        "invalid-envelope",
+        "https-origin",
+        "canonical-origin",
+        "provision-digest",
+        "provision-independent",
+    ]
+    .into_iter()
+    .map(|name| ("cli_tests::lifecycle", name))
+    .chain(
+        [
+            "receive-page-size",
+            "receive-page-order",
+            "receive-page-escapes",
+            "inbox-first-page",
+            "inbox-older-page",
+            "inbox-past-end",
+            "inbox-old-replay",
+            "duplicate-sync-failure",
+        ]
+        .into_iter()
+        .map(|name| ("cli_tests::inbox_pages_preserve_replay_history", name)),
+    )
+    .chain(
+        ["offset-decimal", "offset-nondigits", "offset-overflow"]
+            .into_iter()
+            .map(|name| ("cli_tests::parses_decimal_offsets", name)),
+    ) {
+        let output = Command::new(env::current_exe().unwrap())
+            .args(["--exact", test, "--nocapture"])
+            .env("STRAPS_CLI_INVERT", name)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(
+            !output.status.success(),
+            "counterfactual did not fail: {name}"
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(name),
+            "wrong counterfactual failed: {name}"
+        );
+    }
+}
+
+#[test]
+fn private_state_refusal() {
+    let temp = Temp::new();
+    let store = Store::open(&temp.0).unwrap();
+    let other = Temp::new();
+    fs::write(&other.0, b"secret").unwrap();
+    std::os::unix::fs::symlink(&other.0, temp.0.join("state.json")).unwrap();
+    assert!(store.load().is_err());
+    assert!(store.init(pairings().0).is_err());
+    fs::remove_file(temp.0.join("state.json")).unwrap();
+    store.init(pairings().0).unwrap();
+    fs::set_permissions(
+        temp.0.join("state.json"),
+        std::os::unix::fs::PermissionsExt::from_mode(0o644),
+    )
+    .unwrap();
+    assert!(store.load().is_err());
+    fs::remove_file(&other.0).unwrap();
+}

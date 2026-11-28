@@ -1,0 +1,6 @@
+.gradle/
+.gradle-jvm/
+build/
+app/build/
+local.properties
+*.iml

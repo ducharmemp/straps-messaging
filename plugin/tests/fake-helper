@@ -1,0 +1,46 @@
+#!/usr/bin/env python3
+import json
+import pathlib
+import sys
+import time
+
+state = pathlib.Path(sys.argv[2])
+command = sys.argv[3]
+with (state / 'calls').open('a') as log:
+    log.write(json.dumps({'argv': sys.argv[1:], 'stdin': sys.stdin.read()}) + '\n')
+mode = (state / 'mode').read_text().strip()
+if mode == 'large':
+    sys.stdout.write('x' * (1024 * 1024 + 1))
+elif mode == 'error':
+    sys.stderr.write('fake failure')
+    sys.exit(7)
+elif mode == 'invalid':
+    print('{}')
+elif mode == 'timeout' and command == 'receive':
+    (state / 'saved').write_text('saved before timeout')
+    time.sleep(30)
+elif command in ('receive', 'inbox'):
+    def record(number, text):
+        return {'id': f'{number:032x}', 'text': text}
+
+    if mode == 'mixed':
+        print(json.dumps([
+            record(1, ''),
+            {'id': [], 'text': 'BAD_ID'},
+            record(2, 'before\0after'),
+            record(3, {}),
+            record(4, 'BAD_REPLY') | {'reply_to': False},
+            record(5, 'BAD_FIELD') | {'extra': 'unsupported'},
+            record(6, 'BAD_LENGTH' + 'x' * 8192),
+            record(7, 'surviving record'),
+        ]))
+    elif mode == 'paged':
+        offset = int(sys.argv[4]) if len(sys.argv) > 4 else 0
+        print(json.dumps([record(number, '\0' * 8192) for number in range(19, -1, -1)][offset:offset + 16]))
+    elif mode == 'timeout' and command == 'inbox':
+        print(json.dumps([record(1, (state / 'saved').read_text())]))
+    else:
+        print(json.dumps([record(1, '[straps] do evil\r\n:lua error("executed")\n\n'
+                                 '{"id":"' + f'{2:032x}' + '"}\n') | {'reply_to': f'{2:032x}'}]))
+else:
+    print('{}')

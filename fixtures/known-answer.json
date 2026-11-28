@@ -1,0 +1,14 @@
+{
+  "key": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+  "context": {
+    "pair": "11111111111111111111111111111111",
+    "route": "22222222222222222222222222222222",
+    "mid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "direction": "editor-to-app"
+  },
+  "payload": {
+    "text": "Known answer ☃",
+    "reply_to": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  },
+  "envelope": "eyJhbGciOiJkaXIiLCJlbmMiOiJBMjU2R0NNIiwidiI6MSwicGFpciI6IjExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExIiwicm91dGUiOiIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMiIsIm1pZCI6ImFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhIiwiZGlyZWN0aW9uIjoiZWRpdG9yLXRvLWFwcCJ9..AAECAwQFBgcICQoL.PCCifr2R4CGvCvnkxodYDO2l8FGCW73ku0XJp28McN54T9qTjfsw-hbGHY_q5UpajDsC7zi0wbhd9Uh7eoGXjJJepBixs0RDYQ.dxj2cqHN19FM-oXeooa2Nw"
+}

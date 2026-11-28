@@ -1,0 +1,21 @@
+plugins {
+    id 'org.jetbrains.kotlin.jvm' version '2.0.21'
+}
+repositories { mavenCentral() }
+kotlin { jvmToolchain(17) }
+sourceSets {
+    test.java.srcDirs = ['app/src/androidTest/java']
+    main.kotlin {
+        srcDirs = ['app/src/main/kotlin', '../jvm/src/main/kotlin']
+        exclude '**/Main.kt', '**/EndpointMain.kt'
+    }
+    test.kotlin.srcDirs = ['checks/src/test/kotlin']
+}
+dependencies {
+    compileOnly 'org.robolectric:android-all:15-robolectric-12650502'
+    implementation 'com.nimbusds:nimbus-jose-jwt:10.10'
+    implementation 'com.fasterxml.jackson.core:jackson-databind:2.18.2'
+    testCompileOnly 'org.robolectric:android-all:15-robolectric-12650502'
+    testImplementation 'junit:junit:4.13.2'
+}
+test { systemProperty 'counterfactual', System.getProperty('counterfactual', '') }

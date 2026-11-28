@@ -1,0 +1,26 @@
+plugins {
+    id 'org.jetbrains.kotlin.jvm' version '2.0.21'
+    id 'application'
+}
+
+repositories { mavenCentral() }
+
+dependencies {
+    implementation 'com.nimbusds:nimbus-jose-jwt:10.10'
+    implementation 'com.fasterxml.jackson.core:jackson-databind:2.18.2'
+    testImplementation 'junit:junit:4.13.2'
+}
+
+kotlin { jvmToolchain(17) }
+application { mainClass = 'straps.message.MainKt' }
+tasks.register('endpointScripts', CreateStartScripts) {
+    mainClass = 'straps.message.EndpointMainKt'
+    applicationName = 'straps-message-endpoint'
+    outputDir = layout.buildDirectory.dir('endpointScripts').get().asFile
+    classpath = tasks.jar.outputs.files + configurations.runtimeClasspath
+}
+distributions.main.contents {
+    from(tasks.endpointScripts) { into 'bin'; filePermissions { unix('rwxr-xr-x') } }
+}
+dependencyLocking { lockAllConfigurations() }
+test { systemProperty 'counterfactual', System.getProperty('counterfactual', '') }
