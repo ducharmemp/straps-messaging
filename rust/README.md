@@ -1,10 +1,10 @@
 # Rust messaging client and reference codec
 
-The `straps-message-protocol` executable provisions pairing documents and exchanges encrypted messages through an HTTPS relay. The `interop` example remains a stateless codec test command; use throwaway keys with that example.
+The `straps-message-client` executable provisions pairing documents and exchanges encrypted messages through an HTTPS relay. The `interop` example remains a stateless codec test command; use throwaway keys with that example.
 
 ## Messaging commands
 
-Run `straps-message-protocol --state DIR COMMAND`. The state directory must have an existing parent. Commands are:
+Run `straps-message-client --state DIR COMMAND`. The state directory must have an existing parent. Commands are:
 
 - `provision ORIGIN LISTEN`: generate independent random keys, bearer credentials, route identifiers and pair identifier. Print one JSON object containing `editor`, `app`, and `relay`. This command never opens or creates `DIR`. `ORIGIN` must be a canonical HTTPS origin without a trailing slash, credentials, path, query or fragment. `LISTEN` must be a loopback socket address.
 - `init`: read the raw v1 pairing JSON object from stdin and persist it. Refuse to overwrite existing state. Print `{"status":"initialized"}`.

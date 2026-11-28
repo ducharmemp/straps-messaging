@@ -12,11 +12,11 @@ This monorepo contains the Straps Neovim plugin, Android app, and their shared m
 
 ## Set up a pair
 
-Build the Rust helper with `cargo build --locked` in `rust/`, using [the pinned build environment](rust/README.md). Run the relay behind HTTPS with a trusted certificate. Choose a new, private editor state directory outside the workspace. Run `straps-message-protocol --state "$state" provision https://relay.example.org 127.0.0.1:8080` with standard output redirected into a new private file (`umask 077`). The output contains secret `editor` and `app` objects and a `relay` object containing bearer digests. Do not paste the file into a transcript. Separate the three objects without printing them to a terminal.
+Build the Rust helper with `cargo build --locked` in `rust/`, using [the pinned build environment](rust/README.md). Run the relay behind HTTPS with a trusted certificate. Choose a new, private editor state directory outside the workspace. Run `straps-message-client --state "$state" provision https://relay.example.org 127.0.0.1:8080` with standard output redirected into a new private file (`umask 077`). The output contains secret `editor` and `app` objects and a `relay` object containing bearer digests. Do not paste the file into a transcript. Separate the three objects without printing them to a terminal.
 
-Install only the `relay` object on the relay host. When adding a pair to an existing relay, append the two new routes to its config and keep the existing registered routes. Configure and start the service using [the relay instructions](../straps-relay/README.md). Pass the `editor` object on stdin to `straps-message-protocol --state "$state" init`. Transfer the `app` object through an authenticated, confidential channel. Import it on Android with the document picker and confirm the origin and pair ID. Remove the secret transfer copies after import. Never reimport an old bundle after losing or restoring state; provision a fresh pair. The clients cannot detect reuse after total local state loss.
+Install only the `relay` object on the relay host. When adding a pair to an existing relay, append the two new routes to its config and keep the existing registered routes. Configure and start the service using [the relay instructions](../straps-relay/README.md). Pass the `editor` object on stdin to `straps-message-client --state "$state" init`. Transfer the `app` object through an authenticated, confidential channel. Import it on Android with the document picker and confirm the origin and pair ID. Remove the secret transfer copies after import. Never reimport an old bundle after losing or restoring state; provision a fresh pair. The clients cannot detect reuse after total local state loss.
 
-Add `plugin/` to Neovim's runtime path and call `require('straps_messenger').setup({ helper = '/absolute/path/to/straps-message-protocol', state = '/absolute/path/to/state' })`. Fetch the next relay envelope with `:MessengerReceive`. Reopen saved messages with `:MessengerInbox` or use `:MessengerInbox 16` for the next page. Open a composer with `:MessengerDraft` or `:MessengerReply <message-id>`. Use `:MessengerSend` to review and approve the outgoing text. See [the Android build instructions](android/README.md) and [the Kotlin endpoint instructions](jvm/README.md).
+Add `plugin/` to Neovim's runtime path and call `require('straps_messenger').setup({ helper = '/absolute/path/to/straps-message-client', state = '/absolute/path/to/state' })`. Fetch the next relay envelope with `:MessengerReceive`. Reopen saved messages with `:MessengerInbox` or use `:MessengerInbox 16` for the next page. Open a composer with `:MessengerDraft` or `:MessengerReply <message-id>`. Use `:MessengerSend` to review and approve the outgoing text. See [the Android build instructions](android/README.md) and [the Kotlin endpoint instructions](jvm/README.md).
 
 ## Message protocol v1
 
@@ -71,7 +71,7 @@ ref=github:NixOS/nixpkgs/332be32d7d0c4a8958a51915e145e99171b16107
 relay=$(nix build --no-link --print-out-paths ./straps-relay)
 nix shell "$ref#python3" "$ref#jdk17" "$ref#openssl" "$ref#kvrocks" "$ref#neovim" \
   -c python3 straps-message-protocol/fixtures/relay_exchange.py \
-  --rust straps-message-protocol/rust/target/debug/straps-message-protocol \
+  --rust straps-message-protocol/rust/target/debug/straps-message-client \
   --jvm straps-message-protocol/jvm/build/install/straps-message-jvm/bin/straps-message-endpoint \
   --relay "$relay/bin/straps-relay"
 ```

@@ -1,6 +1,6 @@
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use openssl::symm::{Cipher, encrypt_aead};
-use straps_message_protocol::*;
+use straps_message_client::*;
 
 fn context() -> Context {
     Context {

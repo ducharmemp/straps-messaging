@@ -12,7 +12,7 @@ use std::{
 fn process_lock_and_command_contract() {
     let temp = std::env::temp_dir().join(format!("straps-cli-process-{}", std::process::id()));
     fs::DirBuilder::new().mode(0o700).create(&temp).unwrap();
-    let bin = env!("CARGO_BIN_EXE_straps-message-protocol");
+    let bin = env!("CARGO_BIN_EXE_straps-message-client");
     let state = temp.join("state");
     let output = Command::new(bin)
         .arg("--state")

@@ -1,6 +1,6 @@
 use serde::Deserialize;
 use std::io::{self, Read};
-use straps_message_protocol::{Context, Payload, decode, encode, key_from_hex};
+use straps_message_client::{Context, Payload, decode, encode, key_from_hex};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

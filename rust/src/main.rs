@@ -14,7 +14,7 @@ use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
-use straps_message_protocol::{Context, MAX_TEXT, MAX_WIRE, Payload, decode, encode, key_from_hex};
+use straps_message_client::{Context, MAX_TEXT, MAX_WIRE, Payload, decode, encode, key_from_hex};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const LIMIT: u64 = 1 << 20;
@@ -533,7 +533,7 @@ fn inbox_offset(value: &str) -> Result<usize> {
 fn run() -> Result<serde_json::Value> {
     let args: Vec<_> = env::args().skip(1).collect();
     if args.len() < 3 || args[0] != "--state" {
-        return Err("usage: straps-message-protocol --state DIR init|send|retry|receive|inbox [OFFSET]|provision ORIGIN LISTEN".into());
+        return Err("usage: straps-message-client --state DIR init|send|retry|receive|inbox [OFFSET]|provision ORIGIN LISTEN".into());
     }
     if args[2] == "provision" && args.len() == 5 {
         return provision(&args[3], &args[4]);
@@ -582,7 +582,7 @@ fn main() {
     match run() {
         Ok(value) => println!("{value}"),
         Err(error) => {
-            eprintln!("straps-message-protocol: {error}");
+            eprintln!("straps-message-client: {error}");
             std::process::exit(1);
         }
     }
