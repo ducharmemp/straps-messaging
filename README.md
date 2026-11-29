@@ -7,8 +7,7 @@ This repository contains the Straps Neovim plugin, shared message protocol, and 
 | `plugin/` | Neovim inbox and message composer |
 | `relay/` | Opaque message queue service backed by Apache Kvrocks |
 | `rust/` | Editor client helper and Rust codec |
-| `jvm/` | Kotlin endpoint code shared with Android and JVM tests |
-| `fixtures/` | Protocol fixtures and cross-client checks |
+| `fixtures/` | Protocol test data |
 
 ## Set up a pair
 
@@ -16,11 +15,11 @@ Build the Rust helper with `cargo build --locked` in `rust/`, using [the pinned 
 
 Install only the `relay` object on the relay host. When adding a pair to an existing relay, append the two new routes to its config and keep the existing registered routes. Configure and start the service using [the relay instructions](relay/README.md). Pass the `editor` object on stdin to `straps-message-client --state "$state" init`. Transfer the `app` object through an authenticated, confidential channel. Import it on Android with the document picker and confirm the origin and pair ID. Remove the secret transfer copies after import. Never reimport an old bundle after losing or restoring state; provision a fresh pair. The clients cannot detect reuse after total local state loss.
 
-Add `plugin/` to Neovim's runtime path and call `require('straps_messenger').setup({ helper = '/absolute/path/to/straps-message-client', state = '/absolute/path/to/state' })`. Fetch the next relay envelope with `:MessengerReceive`. Reopen saved messages with `:MessengerInbox` or use `:MessengerInbox 16` for the next page. Open a composer with `:MessengerDraft` or `:MessengerReply <message-id>`. Use `:MessengerSend` to review and approve the outgoing text. See [the Android build instructions](https://github.com/ducharmemp/straps-messaging-android#toolchain) and [the Kotlin endpoint instructions](jvm/README.md) for the JVM launcher.
+Add `plugin/` to Neovim's runtime path and call `require('straps_messenger').setup({ helper = '/absolute/path/to/straps-message-client', state = '/absolute/path/to/state' })`. Fetch the next relay envelope with `:MessengerReceive`. Reopen saved messages with `:MessengerInbox` or use `:MessengerInbox 16` for the next page. Open a composer with `:MessengerDraft` or `:MessengerReply <message-id>`. Use `:MessengerSend` to review and approve the outgoing text. See [the Android build instructions](https://github.com/ducharmemp/straps-messaging-android#toolchain).
 
 ## Message protocol v1
 
-Use the Rust and Kotlin reference codecs to verify encrypted envelopes for the Neovim and Android clients. The relay accepts the compact envelope as an opaque HTTP body. The codecs do not connect to the relay, provision keys, or track received messages.
+The Rust client and Android app exchange encrypted envelopes. The relay accepts the compact envelope as an opaque HTTP body.
 
 ## Envelope
 
@@ -46,34 +45,17 @@ Each limit applies: at most 65,536 envelope bytes, 1,024 decoded header bytes, 4
 
 Supply the expected pair, direction, and route from trusted local configuration. Supply the expected message identifier from the HTTP operation. Select the receive key from local configuration. Accept plaintext only after verifying the authentication tag and comparing all four authenticated fields with the expected context. An authenticated envelope grants no permission to start or steer Straps and does not establish freshness. The relay can read all protected header fields. It cannot decrypt `text` or `reply_to` without a direction key.
 
-Provision independent random 32-byte keys for the two directions through an authenticated, confidential channel outside the relay. The planned import confirms the relay origin and pair identity; confirmation alone cannot authenticate the pairing file. Static keys provide no forward secrecy. Before production use, the sender must persist a reservation before each encryption and stop after at most 2²⁰ reservations per direction key. Replace keys if reservation state is lost or restored. Retry a submission with the same message identifier and exact saved envelope bytes. Store duplicate detection before acknowledging a message. The reference codecs enforce none of these persistence requirements.
+Provision independent random 32-byte keys for the two directions through an authenticated, confidential channel outside the relay. Pairing import confirms the relay origin and pair identity; confirmation alone cannot authenticate the pairing file. Static keys provide no forward secrecy. The sender must persist a reservation before each encryption and stop after at most 2²⁰ reservations per direction key. Replace keys if reservation state is lost or restored. Retry a submission with the same message identifier and exact saved envelope bytes. Store duplicate detection before acknowledging a message.
 
 If a key is compromised, clients must reject envelopes under it. Provision a fresh pair, routes, and keys. Revoke the old relay credentials while retaining the old routes in the relay registry. If the 64-route registry is full, stop provisioning until an operator can migrate or retire routes. Migration and quarantine procedures remain outside this codec step.
 
-## Run the interoperability checks
+## Run the component tests
 
-From the workspace root, build and test the Rust example with the commands in [the Rust README](rust/README.md). Build and test the JVM launcher, then run the shared checks:
-
-```sh
-ref=github:NixOS/nixpkgs/332be32d7d0c4a8958a51915e145e99171b16107
-export JAVA_HOME="$(nix eval --raw "$ref#jdk17.outPath")"
-(cd straps-message-protocol/jvm && nix shell "$ref#jdk17" -c ./gradlew --no-daemon clean test installDist --dependency-verification strict)
-(cd straps-message-protocol && nix shell "$ref#python3" "$ref#jdk17" -c python3 fixtures/check.py)
-(cd straps-message-protocol && nix shell "$ref#python3" "$ref#jdk17" -c python3 fixtures/check.py --counterfactuals)
-```
-
-The shared checks decode `fixtures/known-answer.json` in each codec and send envelopes from each encoder to the other decoder. The known-answer fixture uses a public test key and fixed initialization vector. Use these launchers with throwaway keys only. The JVM tests do not exercise Android.
-
-From the workspace root, build the Rust helper and JVM launcher before running the disposable HTTPS exchange. Run the fixture on a trusted development host; it binds temporary loopback ports and uses throwaway credentials.
+Run the Rust tests using [the Rust README](rust/README.md) and the relay tests using [the relay README](relay/README.md). From the workspace root where this repository is checked out as `straps-message-protocol`, run the Neovim plugin tests:
 
 ```sh
 ref=github:NixOS/nixpkgs/332be32d7d0c4a8958a51915e145e99171b16107
-relay=$(nix build --no-link --print-out-paths path:./straps-message-protocol/relay)
-nix shell "$ref#python3" "$ref#jdk17" "$ref#openssl" "$ref#kvrocks" "$ref#neovim" \
-  -c python3 straps-message-protocol/fixtures/relay_exchange.py \
-  --rust straps-message-protocol/rust/target/debug/straps-message-client \
-  --jvm straps-message-protocol/jvm/build/install/straps-message-jvm/bin/straps-message-endpoint \
-  --relay "$relay/bin/straps-relay"
+nix shell "$ref#python3" "$ref#neovim" -c python3 straps-message-protocol/plugin/tests/run.py
 ```
 
-The exchange sends an editor message with the Rust helper and sends a reply with the Kotlin endpoint. Headless Neovim displays the reply through `:MessengerReceive`. The fixture does not start the Android app.
+`fixtures/known-answer.json` records a protocol test vector with a public test key and a fixed initialization vector. The component suites do not run a message exchange against the Android app.
