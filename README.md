@@ -1,6 +1,6 @@
 # Straps Messaging
 
-This repository contains the Straps Neovim plugin, shared message protocol, and relay service. The Android app lives in [straps-android](https://github.com/ducharmemp/straps-android).
+This repository contains the Straps Neovim plugin, shared message protocol, and relay service. The Android app lives in [straps-messaging-android](https://github.com/ducharmemp/straps-messaging-android).
 
 | Directory | Component |
 | --- | --- |
@@ -16,7 +16,7 @@ Build the Rust helper with `cargo build --locked` in `rust/`, using [the pinned 
 
 Install only the `relay` object on the relay host. When adding a pair to an existing relay, append the two new routes to its config and keep the existing registered routes. Configure and start the service using [the relay instructions](relay/README.md). Pass the `editor` object on stdin to `straps-message-client --state "$state" init`. Transfer the `app` object through an authenticated, confidential channel. Import it on Android with the document picker and confirm the origin and pair ID. Remove the secret transfer copies after import. Never reimport an old bundle after losing or restoring state; provision a fresh pair. The clients cannot detect reuse after total local state loss.
 
-Add `plugin/` to Neovim's runtime path and call `require('straps_messenger').setup({ helper = '/absolute/path/to/straps-message-client', state = '/absolute/path/to/state' })`. Fetch the next relay envelope with `:MessengerReceive`. Reopen saved messages with `:MessengerInbox` or use `:MessengerInbox 16` for the next page. Open a composer with `:MessengerDraft` or `:MessengerReply <message-id>`. Use `:MessengerSend` to review and approve the outgoing text. See [the Android build instructions](https://github.com/ducharmemp/straps-android#toolchain) and [the Kotlin endpoint instructions](jvm/README.md) for the JVM launcher.
+Add `plugin/` to Neovim's runtime path and call `require('straps_messenger').setup({ helper = '/absolute/path/to/straps-message-client', state = '/absolute/path/to/state' })`. Fetch the next relay envelope with `:MessengerReceive`. Reopen saved messages with `:MessengerInbox` or use `:MessengerInbox 16` for the next page. Open a composer with `:MessengerDraft` or `:MessengerReply <message-id>`. Use `:MessengerSend` to review and approve the outgoing text. See [the Android build instructions](https://github.com/ducharmemp/straps-messaging-android#toolchain) and [the Kotlin endpoint instructions](jvm/README.md) for the JVM launcher.
 
 ## Message protocol v1
 
