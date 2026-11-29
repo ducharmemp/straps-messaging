@@ -1,6 +1,6 @@
 # Kotlin messaging endpoint
 
-Include `src/main/kotlin/straps/message/Codec.kt` and `Endpoint.kt` in Android. Exclude `Main.kt` and `EndpointMain.kt`. The core uses Kotlin, Java HTTPS connections, Jackson, and Nimbus JOSE. Android provides persistent storage. Calls block and must run outside the Android main thread.
+The separate `straps-android` repository keeps copies of `src/main/kotlin/straps/message/Codec.kt` and `Endpoint.kt`. The core uses Kotlin, Java HTTPS connections, Jackson, and Nimbus JOSE. Android provides persistent storage. Calls block and must run outside the Android main thread.
 
 ## Source API
 
