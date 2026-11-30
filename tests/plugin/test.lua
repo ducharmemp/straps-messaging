@@ -5,13 +5,13 @@ local function check(value, message)
   if count == invert then value = not value end
   assert(value, 'assertion ' .. count .. ': ' .. message)
 end
-local root = vim.fn.getcwd() .. '/straps-message-protocol/plugin'
+local root = vim.fn.fnamemodify(debug.getinfo(1, 'S').source:sub(2), ':p:h:h:h')
 vim.opt.rtp:prepend(root)
 local state = vim.fn.tempname()
 vim.fn.mkdir(state, 'p')
 local function mode(value) vim.fn.writefile({ value }, state .. '/mode') end
 mode('normal')
-local helper = root .. '/tests/fake-helper'
+local helper = root .. '/tests/plugin/fake-helper'
 local notifications = {}
 vim.notify = function(text) notifications[#notifications + 1] = text end
 local choice = 'Cancel'
@@ -31,7 +31,29 @@ local function done(command)
   vim.cmd(command)
   wait_for(function() return #notifications > before end)
 end
-check(not pcall(messenger.setup, { helper = 'relative', state = state }), 'relative helper rejected')
+check(not pcall(messenger.setup, { helper = 'bin/relative', state = state }), 'relative helper path rejected')
+check(not pcall(messenger.setup, { helper = '', state = state }), 'empty helper rejected')
+check(not pcall(messenger.setup, { helper = helper, state = 'relative' }), 'relative state rejected')
+local system = vim.system
+local spawned
+vim.system = function(argv) spawned = argv; error('intercepted') end
+messenger.setup()
+vim.cmd('MessengerInbox')
+vim.system = system
+check(vim.deep_equal(spawned, { 'straps-message-client', '--state', vim.fn.stdpath('state') .. '/straps-messenger', 'inbox' }),
+  'default helper name and state directory')
+check(vim.fn.isdirectory(vim.fn.stdpath('state') .. '/straps-messenger') == 0, 'setup leaves state creation to the helper')
+local bin = vim.fn.tempname()
+vim.fn.mkdir(bin, 'p')
+vim.uv.fs_symlink(helper, bin .. '/fake-message-client')
+vim.env.PATH = bin .. ':' .. vim.env.PATH
+messenger.setup({ helper = 'fake-message-client', state = state })
+choice = 'Retry'
+done('MessengerRetry')
+choice = 'Cancel'
+check(#calls() == 1 and calls()[1].argv[3] == 'retry', 'bare helper name resolved through PATH')
+vim.fn.delete(state .. '/calls')
+vim.fn.delete(bin, 'rf')
 messenger.setup({ helper = helper, state = state, agent_drafts = false })
 check(not pcall(messenger.agent_draft, { text = 'agent' }), 'agent disabled')
 vim.cmd('MessengerDraft hello')

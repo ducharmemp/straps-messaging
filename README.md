@@ -4,7 +4,7 @@ This repository contains the Straps Neovim plugin, shared message protocol, and 
 
 | Directory | Component |
 | --- | --- |
-| `plugin/` | Neovim inbox and message composer |
+| `lua/` | Neovim inbox and message composer |
 | `relay/` | Opaque message queue service backed by Apache Kvrocks |
 | `rust/` | Editor client helper and Rust codec |
 | `fixtures/` | Protocol test data |
@@ -15,7 +15,7 @@ Build the Rust helper with `cargo build --locked` in `rust/`, using [the pinned 
 
 Install only the `relay` object on the relay host. When adding a pair to an existing relay, append the two new routes to its config and keep the existing registered routes. Configure and start the service using [the relay instructions](relay/README.md). Pass the `editor` object on stdin to `straps-message-client --state "$state" init`. Transfer the `app` object through an authenticated, confidential channel. Import it on Android with the document picker and confirm the origin and pair ID. Remove the secret transfer copies after import. Never reimport an old bundle after losing or restoring state; provision a fresh pair. The clients cannot detect reuse after total local state loss.
 
-Add `plugin/` to Neovim's runtime path and call `require('straps_messenger').setup({ helper = '/absolute/path/to/straps-message-client', state = '/absolute/path/to/state' })`. Fetch the next relay envelope with `:MessengerReceive`. Reopen saved messages with `:MessengerInbox` or use `:MessengerInbox 16` for the next page. Open a composer with `:MessengerDraft` or `:MessengerReply <message-id>`. Use `:MessengerSend` to review and approve the outgoing text. See [the Android build instructions](https://github.com/ducharmemp/straps-messaging-android#toolchain).
+Install this repository as a Neovim plugin and call `require('straps_messenger').setup()`. By default the plugin runs `straps-message-client` from `PATH` with the state directory `stdpath('state') .. '/straps-messenger'`, which is `~/.local/state/nvim/straps-messenger` unless `XDG_STATE_HOME` or `NVIM_APPNAME` changes it. Use that directory as `$state` when you run `init`. Pass `helper` as a command name or an absolute path, and `state` as an absolute path, to override them: `setup({ helper = '/absolute/path/to/straps-message-client', state = '/absolute/path/to/state' })`. The plugin does not create the state directory; the helper creates it with mode 0700. Fetch the next relay envelope with `:MessengerReceive`. Reopen saved messages with `:MessengerInbox` or use `:MessengerInbox 16` for the next page. Open a composer with `:MessengerDraft` or `:MessengerReply <message-id>`. Use `:MessengerSend` to review and approve the outgoing text. See [the Android build instructions](https://github.com/ducharmemp/straps-messaging-android#toolchain).
 
 ## Message protocol v1
 
@@ -51,11 +51,11 @@ If a key is compromised, clients must reject envelopes under it. Provision a fre
 
 ## Run the component tests
 
-Run the Rust tests using [the Rust README](rust/README.md) and the relay tests using [the relay README](relay/README.md). From the workspace root where this repository is checked out as `straps-message-protocol`, run the Neovim plugin tests:
+Run the Rust tests using [the Rust README](rust/README.md) and the relay tests using [the relay README](relay/README.md). From the repository root, run the Neovim plugin tests:
 
 ```sh
 ref=github:NixOS/nixpkgs/332be32d7d0c4a8958a51915e145e99171b16107
-nix shell "$ref#python3" "$ref#neovim" -c python3 straps-message-protocol/plugin/tests/run.py
+nix shell "$ref#python3" "$ref#neovim" -c python3 tests/plugin/run.py
 ```
 
 `fixtures/known-answer.json` records a protocol test vector with a public test key and a fixed initialization vector. The component suites do not run a message exchange against the Android app.

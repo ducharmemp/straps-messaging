@@ -161,11 +161,17 @@ function M.agent_draft(input)
   return 'Draft opened for human review. No message was sent.'
 end
 
+M.defaults = { helper = 'straps-message-client', state = vim.fn.stdpath('state') .. '/straps-messenger' }
+
+local function absolute(value)
+  return type(value) == 'string' and value:sub(1, 1) == '/' and not value:find('\0', 1, true)
+end
+
 function M.setup(opts)
-  opts = opts or {}
-  for _, key in ipairs({ 'helper', 'state' }) do
-    assert(type(opts[key]) == 'string' and opts[key]:sub(1, 1) == '/' and not opts[key]:find('\0', 1, true), key .. ' must be an absolute path')
-  end
+  opts = vim.tbl_extend('force', M.defaults, opts or {})
+  assert(absolute(opts.helper) or type(opts.helper) == 'string' and opts.helper ~= '' and not opts.helper:find('[/%z]'),
+    'helper must be an absolute path or a command name on PATH')
+  assert(absolute(opts.state), 'state must be an absolute path')
   assert(opts.agent_drafts == nil or type(opts.agent_drafts) == 'boolean', 'agent_drafts must be boolean')
   if opts.agent_drafts then
     local registry = require('straps.registry')
