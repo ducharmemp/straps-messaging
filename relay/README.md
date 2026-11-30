@@ -2,9 +2,43 @@
 
 Run `straps-relay` to queue opaque messages between a Straps editor and an app while either is offline. Clients must authenticate each other's keys outside the relay and encrypt before upload. Neither the Rust service nor Apache Kvrocks receives message keys. The service accepts opaque bytes and cannot detect a plaintext upload.
 
-## Configure and run
+## Deploy on NixOS
 
-**Use a dedicated, private, standalone Apache Kvrocks 2.17.0 instance with persistent storage.** Use an operating-system-restricted Unix socket or require Kvrocks authentication on loopback. An unauthenticated loopback connection is suitable only when all local processes are trusted. Keep its data directory private and do not configure eviction or grant other applications write access. Use one relay process per instance. Keep `lua-strict-key-accessing no` and `rocksdb.write_options.disable_wal no`. Disable the Kvrocks slow log with `slowlog-log-slower-than -1`, and do not enable command tracing. Put HTTPS in front of the loopback HTTP listener for remote clients. Run the proxy and relay on a trusted host or an isolated network where untrusted processes cannot bind the relay's port while it is down. Disable proxy caching and do not log request or response bodies, authorization headers, or acknowledgment headers. Omit mailbox request paths from access logs if route and message IDs must stay out of logs.
+Add the repository's root flake to the host flake's inputs and lock the revision. For a private checkout, give the deployment machine access to the repository. The guest does not need repository credentials.
+
+```nix
+inputs.straps-messaging.url = "github:ducharmemp/straps-messaging";
+```
+
+Add the module to the host's NixOS configuration:
+
+```nix
+{
+  imports = [ straps-messaging.nixosModules.default ];
+  services.straps-relay.enable = true;
+}
+```
+
+Make `straps-messaging` available from the host flake's inputs when constructing the NixOS configuration. Install the `relay` object from the [pair setup](../README.md#set-up-a-pair) as `/etc/straps-relay/relay.json`, owned by `root` with mode `0600`. Set `services.straps-relay.configFile` to an absolute runtime path to use a different location. Keep the JSON out of Nix source and the store. Its `listen` address must use loopback.
+
+Activate the NixOS configuration through the host's deployment command. **On a new database, run initialization once.** Verify that both units start and that an authenticated read of an empty mailbox returns `204`:
+
+```sh
+sudo systemctl start straps-relay-init.service
+sudo systemctl restart straps-relay.service
+systemctl is-active straps-relay-kvrocks.service
+systemctl is-active straps-relay.service
+```
+
+Get the receive credential from the client setup and send the authenticated request over loopback as described below. Follow the [HTTPS proxy requirements](#https-proxy) for remote clients. The module does not open a firewall port or configure a proxy.
+
+Back up `/var/lib/straps-relay-kvrocks` and the relay JSON through a private backup process. Restart `straps-relay.service` after replacing the JSON or recovering a lost Kvrocks connection. Keep the existing routes when adding a pair and do not rerun initialization on an existing database.
+
+From the repository root, run `nix flake check path:. -L` to build the relay and run the NixOS VM check.
+
+## Configure and run without the NixOS module
+
+**Use a dedicated, private, standalone Apache Kvrocks 2.17.0 instance with persistent storage.** Use an operating-system-restricted Unix socket or require Kvrocks authentication on loopback. An unauthenticated loopback connection is suitable only when all local processes are trusted. Keep its data directory private and do not configure eviction or grant other applications write access. Use one relay process per instance. Keep `lua-strict-key-accessing no` and `rocksdb.write_options.disable_wal no`. Disable the Kvrocks slow log with `slowlog-log-slower-than -1`, and do not enable command tracing. Follow the [HTTPS proxy requirements](#https-proxy) for remote clients.
 
 Create a JSON config with a loopback `listen` address and a `routes` array. Configure two routes per pair, one for each direction. Use random 16-byte values encoded as 32 lowercase hexadecimal characters for the pair and route IDs. For every route generate separate random 32-byte send and receive bearer tokens. Give each client only the tokens for its role. Store the SHA-256 digests of the raw token bytes as 64 lowercase hexadecimal characters in the config. Clients use the token bytes encoded as 64 lowercase hexadecimal characters in the `Authorization` header.
 
@@ -27,6 +61,10 @@ export STRAPS_RELAY_KVROCKS_URL=redis://127.0.0.1:6666/
 ```
 
 Run `init` once. Inspect the exit status before serving. In a second terminal, send an authenticated `GET /v1/mailboxes/{route}` with the receive credential over loopback. An unused mailbox returns `204` and `Cache-Control: no-store`. The relay refuses to serve if the registry is missing or if the config omits or remaps a registered route. Restart with updated digests to rotate credentials. Never assign a registered pair or route to a different client. The service has no route retirement command. Restart the relay after restoring a lost Kvrocks connection.
+
+## HTTPS proxy
+
+Put HTTPS in front of the relay's loopback HTTP listener for remote clients. Run the proxy and relay on a trusted host or an isolated network where untrusted processes cannot bind the relay's port while it is down. Disable proxy caching. Do not log request or response bodies, authorization headers, or acknowledgment headers. Omit mailbox request paths from access logs if route and message IDs must stay out of logs.
 
 ## HTTP protocol
 

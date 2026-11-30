@@ -9,6 +9,10 @@ This repository contains the Straps Neovim plugin, shared message protocol, and 
 | `rust/` | Editor client helper and Rust codec |
 | `fixtures/` | Protocol test data |
 
+## Deploy the relay on NixOS
+
+Import `nixosModules.default` from the repository's root flake and set `services.straps-relay.enable = true`. The module configures the relay and its own persistent Kvrocks database. See [the deployment procedure](relay/README.md#deploy-on-nixos) for the configuration file, first start, and verification.
+
 ## Set up a pair
 
 Build the Rust helper with `cargo build --locked` in `rust/`, using [the pinned build environment](rust/README.md), and put `straps-message-client` on `PATH`. Run the relay behind HTTPS with a trusted certificate. Set `state` to the Neovim plugin's state directory, `~/.local/state/nvim/straps-messenger` by default (see below); it must be new, private and outside the workspace. Run `straps-message-client --state "$state" provision https://relay.example.org 127.0.0.1:8080` with standard output redirected into a new private file (`umask 077`). The output contains secret `editor` and `app` objects and a `relay` object containing bearer digests. Do not paste the file into a transcript. Separate the three objects without printing them to a terminal.

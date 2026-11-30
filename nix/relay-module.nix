@@ -1,0 +1,93 @@
+{ relayPackages, relayNixpkgs }:
+{ config, lib, pkgs, ... }:
+let
+  cfg = config.services.straps-relay;
+  system = pkgs.stdenv.hostPlatform.system;
+  pinnedPkgs = relayNixpkgs.legacyPackages.${system};
+  relay = lib.getExe relayPackages.${system}.default;
+  socket = "/run/straps-relay-kvrocks/kvrocks.sock";
+  kvrocksConfig = pinnedPkgs.writeText "straps-relay-kvrocks.conf" ''
+    unixsocket ${socket}
+    unixsocketperm 700
+    daemonize no
+    supervised systemd
+    cluster-enabled no
+    dir /var/lib/straps-relay-kvrocks
+    rocksdb.block_cache_size 128
+    rocksdb.write_options.disable_wal no
+    lua-strict-key-accessing no
+    slowlog-log-slower-than -1
+  '';
+  sandbox = {
+    User = "straps-relay";
+    Group = "straps-relay";
+    UMask = "0077";
+    NoNewPrivileges = true;
+    ProtectSystem = "strict";
+    ProtectHome = true;
+    PrivateTmp = true;
+  };
+  relayUnit = command: {
+    requires = [ "straps-relay-kvrocks.service" ];
+    after = [ "straps-relay-kvrocks.service" ];
+    environment.STRAPS_RELAY_KVROCKS_URL = "redis+unix://${socket}";
+    serviceConfig = sandbox // {
+      LoadCredential = "relay.json:${cfg.configFile}";
+      ExecStart = "${relay} ${command} %d/relay.json";
+    };
+  };
+  serve = relayUnit "serve";
+in
+{
+  options.services.straps-relay = {
+    enable = lib.mkEnableOption "the Straps messaging relay and its dedicated Kvrocks instance";
+    configFile = lib.mkOption {
+      type = lib.types.str;
+      default = "/etc/straps-relay/relay.json";
+      description = "Absolute runtime path to the root-owned relay JSON, outside the Nix store.";
+    };
+  };
+
+  config = lib.mkIf cfg.enable {
+    assertions = [ {
+      assertion = builtins.match "(/[a-zA-Z0-9._-]+)+" cfg.configFile != null
+        && !(lib.hasPrefix "${builtins.storeDir}/" cfg.configFile)
+        && !(lib.any (part: part == "." || part == "..") (lib.splitString "/" cfg.configFile));
+      message = "services.straps-relay.configFile must be an absolute path outside the Nix store with only letters, digits, dots, underscores, hyphens, and slashes, and no dot or dot-dot components.";
+    } ];
+
+    users.groups.straps-relay = { };
+    users.users.straps-relay = {
+      isSystemUser = true;
+      group = "straps-relay";
+    };
+
+    systemd.services.straps-relay-kvrocks = {
+      description = "Dedicated Kvrocks database for Straps Relay";
+      serviceConfig = sandbox // {
+        Type = "notify";
+        ExecStart = "${lib.getExe pinnedPkgs.kvrocks} -c ${kvrocksConfig}";
+        RuntimeDirectory = "straps-relay-kvrocks";
+        RuntimeDirectoryMode = "0700";
+        StateDirectory = "straps-relay-kvrocks";
+        StateDirectoryMode = "0700";
+        RestrictAddressFamilies = [ "AF_UNIX" ];
+        Restart = "on-failure";
+      };
+    };
+
+    systemd.services.straps-relay-init = lib.recursiveUpdate (relayUnit "init") {
+      description = "Initialize an empty Straps Relay database";
+      serviceConfig.Type = "oneshot";
+    };
+
+    systemd.services.straps-relay = lib.recursiveUpdate serve {
+      description = "Straps messaging relay";
+      wantedBy = [ "multi-user.target" ];
+      serviceConfig = {
+        Restart = "on-failure";
+        RestartSec = "5s";
+      };
+    };
+  };
+}

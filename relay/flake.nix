@@ -7,22 +7,7 @@
     let
       systems = [ "x86_64-linux" "aarch64-linux" ];
       forAllSystems = nixpkgs.lib.genAttrs systems;
-      packageFor = system:
-        let
-          pkgs = nixpkgs.legacyPackages.${system};
-        in
-        pkgs.rustPlatform.buildRustPackage {
-          pname = "straps-relay";
-          version = "0.1.0";
-          src = pkgs.lib.fileset.toSource {
-            root = ./.;
-            fileset = pkgs.lib.fileset.unions [ ./Cargo.toml ./Cargo.lock ./src ./tests ];
-          };
-          cargoLock.lockFile = ./Cargo.lock;
-          nativeCheckInputs = [ pkgs.kvrocks ];
-          doCheck = true;
-          meta.mainProgram = "straps-relay";
-        };
+      packageFor = system: import ./package.nix { pkgs = nixpkgs.legacyPackages.${system}; };
     in
     {
       packages = forAllSystems (system: {
