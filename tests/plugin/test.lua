@@ -31,9 +31,16 @@ local function done(command)
   vim.cmd(command)
   wait_for(function() return #notifications > before end)
 end
-check(not pcall(messenger.setup, { helper = 'bin/relative', state = state }), 'relative helper path rejected')
-check(not pcall(messenger.setup, { helper = '', state = state }), 'empty helper rejected')
-check(not pcall(messenger.setup, { helper = helper, state = 'relative' }), 'relative state rejected')
+local function refused(opts, text)
+  local ok, err = pcall(messenger.setup, opts)
+  return not ok and tostring(err):find(text, 1, true) ~= nil
+end
+check(refused({ helper = 'bin/relative', state = state }, 'helper must be'), 'relative helper path rejected')
+check(refused({ helper = '', state = state }, 'helper must be'), 'empty helper rejected')
+check(refused({ helper = 'a\0b', state = state }, 'helper must be'), 'helper name with NUL rejected')
+check(refused({ helper = '/a\0b', state = state }, 'helper must be'), 'absolute helper with NUL rejected')
+check(refused({ helper = 42, state = state }, 'helper must be'), 'non-string helper rejected')
+check(refused({ helper = helper, state = 'relative' }, 'state must be'), 'relative state rejected')
 local system = vim.system
 local spawned
 vim.system = function(argv) spawned = argv; error('intercepted') end
@@ -42,6 +49,7 @@ vim.cmd('MessengerInbox')
 vim.system = system
 check(vim.deep_equal(spawned, { 'straps-message-client', '--state', vim.fn.stdpath('state') .. '/straps-messenger', 'inbox' }),
   'default helper name and state directory')
+check(vim.fn.isdirectory(vim.fn.stdpath('state')) == 1, 'setup creates the state parent')
 check(vim.fn.isdirectory(vim.fn.stdpath('state') .. '/straps-messenger') == 0, 'setup leaves state creation to the helper')
 local bin = vim.fn.tempname()
 vim.fn.mkdir(bin, 'p')

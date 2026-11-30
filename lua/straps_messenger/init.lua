@@ -173,6 +173,7 @@ function M.setup(opts)
     'helper must be an absolute path or a command name on PATH')
   assert(absolute(opts.state), 'state must be an absolute path')
   assert(opts.agent_drafts == nil or type(opts.agent_drafts) == 'boolean', 'agent_drafts must be boolean')
+  vim.fn.mkdir(vim.fn.fnamemodify(opts.state, ':h'), 'p')
   if opts.agent_drafts then
     local registry = require('straps.registry')
     local existing = registry.get('tool.messenger_draft')
