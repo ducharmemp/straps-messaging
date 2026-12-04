@@ -44,6 +44,10 @@
     machine.succeed("systemctl start straps-relay-init.service; systemctl restart straps-relay.service")
     machine.wait_until_succeeds(f'test "$({curl} {receive} {url})" = 204')
     machine.succeed(f'test "$({curl} {url})" = 401')
+    for path in ("/admin/", "/admin/admin.js"):
+        assert machine.succeed(f"{curl} http://127.0.0.1:8080{path}") == "404"
+    for path in ("pair/start", "pair/finish", "approve/start", "approve/finish"):
+        assert machine.succeed(f"{curl} -X POST http://127.0.0.1:8080/admin/{path}") == "404"
     machine.fail("systemctl start straps-relay-init.service")
     assert machine.succeed(f"{curl} {send} -H 'Content-Type: application/octet-stream' --data-binary opaque-fixture {url}/{message}") == "201"
 

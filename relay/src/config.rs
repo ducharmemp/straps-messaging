@@ -13,11 +13,13 @@ const MAX_ROUTES: usize = 64;
 const ID_HEX_LEN: usize = 32;
 const TOKEN_BYTES: usize = 32;
 
+#[derive(Clone)]
 pub struct Config {
     pub listen: SocketAddr,
     pub routes: BTreeMap<String, Route>,
 }
 
+#[derive(Clone, PartialEq, Eq)]
 pub struct Route {
     pair: String,
     direction: Direction,
@@ -75,7 +77,7 @@ impl Config {
         Self::parse(&bytes)
     }
 
-    fn parse(bytes: &[u8]) -> Result<Self, String> {
+    pub(crate) fn parse(bytes: &[u8]) -> Result<Self, String> {
         let ConfigFile::Object { listen, routes } =
             serde_json::from_slice(bytes).map_err(|err| {
                 format!(
@@ -90,6 +92,10 @@ impl Config {
         if !listen.ip().is_loopback() {
             return Err("listen must use a loopback address".into());
         }
+        Self::from_routes(listen, routes)
+    }
+
+    fn from_routes(listen: SocketAddr, routes: Vec<RouteFile>) -> Result<Self, String> {
         if !(1..=MAX_ROUTES).contains(&routes.len()) {
             return Err(format!(
                 "relay config must contain 1 to {MAX_ROUTES} routes"
@@ -147,6 +153,27 @@ impl Config {
         })
     }
 
+    pub(crate) fn add_pair(&mut self, pair: &Self) -> Result<(), String> {
+        let mut digests: BTreeSet<_> = self
+            .routes
+            .values()
+            .flat_map(|r| [r.send_digest, r.receive_digest])
+            .collect();
+        if self.routes.len() + pair.routes.len() > MAX_ROUTES
+            || pair.routes.iter().any(|(id, route)| {
+                self.routes.contains_key(id)
+                    || self.routes.values().any(|r| r.pair == route.pair)
+                    || !digests.insert(route.send_digest)
+                    || !digests.insert(route.receive_digest)
+            })
+        {
+            return Err(
+                "pair exceeds route limit or reuses a registered route, pair or credential".into(),
+            );
+        }
+        self.routes.extend(pair.routes.clone());
+        Ok(())
+    }
     pub fn registry(&self) -> BTreeMap<String, String> {
         self.routes
             .iter()
@@ -160,6 +187,20 @@ impl Config {
     }
 }
 
+pub(crate) fn parse_pair(routes: &str) -> Result<(String, Config), String> {
+    if routes.len() > MAX_CONFIG_BYTES {
+        return Err("pair exceeds size limit".into());
+    }
+    let routes: [RouteFile; 2] =
+        serde_json::from_str(routes).map_err(|_| "expected an array of two complete routes")?;
+    let config = Config::from_routes(([127, 0, 0, 1], 0).into(), routes.into())?;
+    let pair = config.routes.values().next().unwrap().pair.clone();
+    Ok((pair, config))
+}
+
+pub fn validate_pair(routes: &str) -> Result<String, String> {
+    Ok(parse_pair(routes)?.0)
+}
 impl Route {
     pub fn authorize(&self, bearer: &str, send: bool) -> bool {
         let Some(token) = decode_token(bearer) else {

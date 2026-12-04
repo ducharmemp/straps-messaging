@@ -17,6 +17,9 @@
       };
       checks = forAllSystems (system: {
         straps-relay = self.packages.${system}.default;
+        relay-admin-browser = nixpkgs.legacyPackages.${system}.testers.runNixOSTest (import ./nix/relay-browser-test.nix {
+          relayModule = self.nixosModules.default;
+        });
         relay-nixos = nixpkgs.legacyPackages.${system}.testers.runNixOSTest (import ./nix/relay-test.nix {
           relayModule = self.nixosModules.default;
         });

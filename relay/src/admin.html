@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>Straps relay administration</title>
+  <script src="/admin/admin.js" defer></script>
+</head>
+<body>
+  <main>
+    <h1>Straps relay administration</h1>
+    <p id="status" role="status" aria-live="polite"></p>
+    <fieldset id="controls">
+      <legend>Approver controls</legend>
+      <section>
+        <h2>Enroll this approver</h2>
+        <label for="code">Nine-digit code from the relay operator</label><br>
+        <input id="code" type="password" inputmode="numeric" maxlength="9" size="12" autocomplete="off">
+        <button id="pair" type="button">Enroll passkey</button>
+      </section>
+      <section>
+        <h2>Approve a pair</h2>
+        <label for="routes">Paste the two relay route records (JSON array). Never paste client pairing files, bearer tokens, or encryption keys.</label><br>
+        <textarea id="routes" rows="5" cols="26" maxlength="4096" spellcheck="false" autocapitalize="off" autocomplete="off"></textarea><br>
+        <button id="review" type="button">Review routes</button>
+        <section id="confirmation" hidden>
+          <h3>Review both routes</h3>
+          <p>Compare each value with the trusted pair setup before approving.</p>
+          <div id="records"></div>
+          <button id="approve" type="button">Approve these two routes with passkey</button>
+          <button id="cancel" type="button">Cancel review</button>
+        </section>
+      </section>
+    </fieldset>
+  </main>
+</body>
+</html>

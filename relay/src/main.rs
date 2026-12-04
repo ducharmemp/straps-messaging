@@ -1,4 +1,7 @@
+mod admin;
 mod config;
+mod control;
+mod live;
 #[cfg(test)]
 mod storage_tests;
 mod store;
@@ -39,7 +42,7 @@ const ACK_TOKEN: &str = "ack-token";
 
 #[derive(Clone)]
 struct App {
-    config: Arc<Config>,
+    live: live::Live,
     store: Store,
     requests: Arc<Semaphore>,
 }
@@ -54,8 +57,15 @@ async fn main() {
 
 async fn run() -> Result<(), String> {
     let args: Vec<_> = env::args_os().skip(1).collect();
+    if let [command] = args.as_slice()
+        && let Some(command @ ("start-pair" | "revoke-approver")) = command.to_str()
+    {
+        return control::client(command).await;
+    }
     let [command, path] = args.as_slice() else {
-        return Err("usage: straps-relay <init|serve> CONFIG.json".into());
+        return Err(
+            "usage: straps-relay <init|serve> CONFIG.json | start-pair | revoke-approver".into(),
+        );
     };
     let init = match command.to_str() {
         Some("init") => true,
@@ -76,18 +86,22 @@ async fn run() -> Result<(), String> {
     let store = Store::connect(&url)
         .await
         .map_err(|_| "Kvrocks connection failed")?;
-    store.register(&config.registry(), init).await.map_err(|_| {
-        if init {
-            "Kvrocks initialization failed; use a dedicated empty instance"
-        } else {
-            "Kvrocks registration failed; check backend availability, initialization and existing route mappings"
-        }
-    })?;
     let Some(listener) = listener else {
-        return Ok(());
+        return store
+            .register(&config.registry(), true)
+            .await
+            .map_err(|_| "Kvrocks initialization failed; use a dedicated empty instance".into());
+    };
+    let live = live::Live::open(config, store.clone()).await.map_err(|_| {
+        "Kvrocks registration failed; check backend availability, initialization and existing route mappings"
+    })?;
+    let admin = match env::var("STRAPS_RELAY_ADMIN_ORIGIN") {
+        Ok(origin) => Some(admin::Admin::new(&origin, live.clone())?),
+        Err(env::VarError::NotPresent) => None,
+        Err(_) => return Err("invalid admin origin".into()),
     };
     let app = App {
-        config: Arc::new(config),
+        live,
         store,
         requests: Arc::new(Semaphore::new(MAX_REQUESTS)),
     };
@@ -95,8 +109,23 @@ async fn run() -> Result<(), String> {
     let router = Router::new()
         .route("/v1/mailboxes/{route}", get(peek).delete(ack))
         .route("/v1/mailboxes/{route}/{id}", post(put))
-        .with_state(app)
-        .layer(middleware::from_fn(no_store));
+        .with_state(app);
+    let router = if let Some(admin) = admin {
+        control::listen(admin.clone())?;
+        router.merge(admin.router())
+            .route("/admin", get(|| async { axum::response::Redirect::temporary("/admin/") }))
+            .route("/admin/", get(|| async {
+                ([(header::CONTENT_SECURITY_POLICY, "default-src 'none'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"),
+                  (header::REFERRER_POLICY, "no-referrer"), (header::X_CONTENT_TYPE_OPTIONS, "nosniff")],
+                 axum::response::Html(include_str!("admin.html")))
+            }))
+            .route("/admin/admin.js", get(|| async {
+                ([(header::CONTENT_TYPE, "text/javascript"), (header::X_CONTENT_TYPE_OPTIONS, "nosniff")], include_str!("admin.js"))
+            }))
+    } else {
+        router
+    }
+    .layer(middleware::from_fn(no_store));
     let connections = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     loop {
         let permit = connections
@@ -143,7 +172,8 @@ fn authorized(app: &App, route: &str, headers: &HeaderMap, send: bool) -> bool {
     values.next().is_none()
         && scheme.eq_ignore_ascii_case("bearer")
         && app
-            .config
+            .live
+            .snapshot()
             .routes
             .get(route)
             .is_some_and(|route| route.authorize(bearer, send))
@@ -171,7 +201,7 @@ async fn prune(app: App) {
     interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
     loop {
         interval.tick().await;
-        for route in app.config.routes.keys() {
+        for route in app.live.snapshot().routes.keys() {
             let _ = apply(&app, route, Operation::Prune).await;
         }
     }

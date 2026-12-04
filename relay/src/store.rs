@@ -77,9 +77,36 @@ end
 return 1
 "#;
 
+pub(crate) type Registry = BTreeMap<String, String>;
+
+const REGISTRY_READ: &str = r#"
+local key = KEYS[1]
+if redis.call('TTL', key) ~= -1 or redis.call('HLEN', key) > 100 then
+    return redis.error_reply('ERR invalid relay registry')
+end
+local fields = redis.call('HKEYS', key)
+for _, field in ipairs(fields) do
+    if #field > 64 or redis.call('HSTRLEN', key, field) > 65536 then
+        return redis.error_reply('ERR oversized relay registry field')
+    end
+end
+return redis.call('HGETALL', key)
+"#;
+
+const REGISTRY_CAS: &str = r#"
+local key, count = KEYS[1], tonumber(ARGV[1])
+if redis.call('TTL', key) ~= -1 or redis.call('HLEN', key) ~= count then return 0 end
+for i = 2, 2*count+1, 2 do
+    if redis.call('HGET', key, ARGV[i]) ~= ARGV[i+1] then return 0 end
+end
+redis.call('HSET', key, unpack(ARGV, 2*count+2))
+return 1
+"#;
 #[derive(Clone)]
 pub struct Store {
     connection: MultiplexedConnection,
+    #[cfg(test)]
+    pub(crate) lose_commit_reply: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 pub enum Operation<'a> {
@@ -116,7 +143,11 @@ impl Store {
         let connection = timeout(BACKEND_TIMEOUT, client.get_multiplexed_async_connection())
             .await
             .map_err(|_| backend_timeout())??;
-        Ok(Self { connection })
+        Ok(Self {
+            connection,
+            #[cfg(test)]
+            lose_commit_reply: Default::default(),
+        })
     }
 
     pub async fn register(
@@ -135,6 +166,45 @@ impl Store {
         }
     }
 
+    pub(crate) async fn registry(&self) -> Result<Registry, String> {
+        self.query(&eval(REGISTRY_READ, REGISTRY_KEY))
+            .await
+            .map_err(|_| "cannot read relay registry".into())
+    }
+
+    pub(crate) async fn commit(&self, old: &Registry, new: &Registry) -> Result<bool, String> {
+        let mut cmd = eval(REGISTRY_CAS, REGISTRY_KEY);
+        cmd.arg(old.len());
+        for (k, v) in old {
+            cmd.arg(k).arg(v);
+        }
+        for (k, v) in new {
+            if old.get(k) != Some(v) {
+                cmd.arg(k).arg(v);
+            }
+        }
+        let reply = self.query::<i64>(&cmd).await;
+        #[cfg(test)]
+        let reply = if self
+            .lose_commit_reply
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            Err(backend_timeout())
+        } else {
+            reply
+        };
+        match reply {
+            Ok(1) => Ok(true),
+            Ok(0) => Ok(false),
+            _ => {
+                if self.registry().await? == *new {
+                    Ok(true)
+                } else {
+                    Err("relay registry commit not confirmed".into())
+                }
+            }
+        }
+    }
     pub async fn apply(
         &self,
         route: &str,

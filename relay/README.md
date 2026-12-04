@@ -32,7 +32,7 @@ systemctl is-active straps-relay.service
 
 Get the receive credential from the client setup and send the authenticated request over loopback as described below. Follow the [HTTPS proxy requirements](#https-proxy) for remote clients. The module does not open a firewall port or configure a proxy.
 
-Back up `/var/lib/straps-relay-kvrocks` and the relay JSON through a private backup process. Restart `straps-relay.service` after replacing the JSON or recovering a lost Kvrocks connection. Keep the existing routes when adding a pair and do not rerun initialization on an existing database.
+Back up `/var/lib/straps-relay-kvrocks` and the relay JSON through a private backup process. See [registry upgrades and recovery](#registry-upgrades-and-recovery) before upgrading or restoring. Restart `straps-relay.service` after replacing the JSON or recovering a lost Kvrocks connection. Keep the existing static routes when editing the config. Do not rerun initialization on an existing database.
 
 From the repository root, run `nix flake check path:. -L` to build the relay and run the NixOS VM check.
 
@@ -60,7 +60,30 @@ export STRAPS_RELAY_KVROCKS_URL=redis://127.0.0.1:6666/
 ./target/debug/straps-relay serve relay.json
 ```
 
-Run `init` once. Inspect the exit status before serving. In a second terminal, send an authenticated `GET /v1/mailboxes/{route}` with the receive credential over loopback. An unused mailbox returns `204` and `Cache-Control: no-store`. The relay refuses to serve if the registry is missing or if the config omits or remaps a registered route. Restart with updated digests to rotate credentials. Never assign a registered pair or route to a different client. The service has no route retirement command. Restart the relay after restoring a lost Kvrocks connection.
+Run `init` once. Inspect the exit status before serving. In a second terminal, send an authenticated `GET /v1/mailboxes/{route}` with the receive credential over loopback. An unused mailbox returns `204` and `Cache-Control: no-store`. The relay refuses to serve if the registry is missing or if the config omits or remaps a registered static route. Restart with updated static digests to rotate static credentials. Never assign a registered pair or route to a different client. The service has no route retirement command. Restart the relay after restoring a lost Kvrocks connection.
+
+## Approve a pair from a phone
+
+Phone approval lets a relay operator add a pair to a running relay. Manual static configuration remains available. To enable phone approval on NixOS, set `services.straps-relay.adminOrigin = "https://relay.example.org";` to the fixed public HTTPS origin served by your trusted proxy. Use the origin only, without `/admin/`. The default is `null`, which leaves the admin page and control socket disabled. Without the module, set `STRAPS_RELAY_ADMIN_ORIGIN` for `serve` and create `/run/straps-relay-admin` at each boot with mode `0700` and the relay service account as owner. If a standalone restart reports `cannot bind admin control socket`, stop the relay, verify no relay process is running, and remove the stale `control.sock` from that directory before starting the relay. The NixOS service manages its runtime directory.
+
+**Enroll the approver once.**
+
+1. On the relay host, run `sudo straps-relay start-pair`. The command contacts the running relay over `/run/straps-relay-admin/control.sock`. Keep the nine-digit enrollment code private. It expires after 120 seconds and allows at most five attempts.
+2. On the phone, open `/admin/` at the configured origin (for example, `https://relay.example.org/admin/`). Check the origin, enter the code, and follow the browser's WebAuthn prompt to register the approver. The relay does not receive the authenticator's private key.
+A synced passkey can work on other devices in the same account. The passkey verifies the user for the configured relay origin. Trust the browser, the page served by that origin, and the TLS proxy to present the same routes they submit.
+
+**Approve each new machine remotely.** Skip enrollment once the phone holds the approver credential. No new code or host login is required.
+
+1. On the trusted provisioning machine, extract the bare two-route array from the new pair's private provisioning output: `jq '.relay.routes' provision.json > routes.json`. Transfer only that array to the phone over an authenticated channel and enter it on the admin page. **Never paste the whole provisioning output, an `app` or `editor` bundle, raw bearer tokens, or message keys into the page.**
+4. Compare the full pair ID, both route IDs and directions, and each route's full `send_sha256` and `receive_sha256` digests on the page with the original values on the trusted machine. If any value differs, stop. Otherwise approve with the enrolled authenticator. Verify activation by reading a new, empty mailbox with its receive credential; expect `204`.
+
+The relay stores approved routes in Kvrocks. They take effect without a restart and survive restarts without entries in the static JSON. To revoke a lost or unwanted approver, run `sudo straps-relay revoke-approver` on the relay host. Revocation prevents further approvals with that credential. It does not disable existing channels or revoke their send and receive credentials.
+
+## Registry upgrades and recovery
+
+Before upgrading an existing relay, back up its Kvrocks data and matching static JSON. Use the existing static route set, without adding pairs, for the first start against the existing database. Add new pairs after migration. **Do not downgrade the relay binary after registry migration.**
+
+A backup records the approver and dynamic routes as they existed at backup time. Restoring an older backup can reinstate a revoked approver and lose pairs approved since the backup. Keep the relay inaccessible to remote clients during recovery. Check the restored registry and revoke any approver whose current authority you cannot confirm before reopening access.
 
 ## HTTPS proxy
 
@@ -68,7 +91,7 @@ Put HTTPS in front of the relay's loopback HTTP listener for remote clients. Run
 
 ## HTTP protocol
 
-Use `Authorization: Bearer <token>` on each request. A credential applies to one role on one route. Unauthorized requests return `401`. The relay provides no session discovery.
+Use `Authorization: Bearer <token>` on each mailbox request. A credential applies to one role on one route. Unauthorized requests return `401`. The relay provides no session discovery.
 
 | Operation | Request | Response |
 | --- | --- | --- |

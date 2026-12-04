@@ -5,7 +5,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
-axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "matched-path"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "matched-path", "json"] }
 getrandom = "0.3"
 hex = "0.4"
 http-body-util = "0.1"
@@ -16,7 +16,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 subtle = "2"
-tokio = { version = "1", features = ["net", "rt-multi-thread", "macros", "sync", "time"] }
+tokio = { version = "1", features = ["net", "rt-multi-thread", "macros", "sync", "time", "io-util"] }
+webauthn-rs = { version = "0.6.2", default-features = false }
 
 [dev-dependencies]
 chacha20poly1305 = "0.10"

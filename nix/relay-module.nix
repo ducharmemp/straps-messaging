@@ -41,6 +41,12 @@ in
 {
   options.services.straps-relay = {
     enable = lib.mkEnableOption "the Straps messaging relay and its dedicated Kvrocks instance";
+    adminOrigin = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      example = "https://relay.example.org";
+      description = "Enable phone approval at this fixed HTTPS origin behind the operator's proxy.";
+    };
     configFile = lib.mkOption {
       type = lib.types.str;
       default = "/etc/straps-relay/relay.json";
@@ -56,6 +62,7 @@ in
       message = "services.straps-relay.configFile must be an absolute path outside the Nix store with only letters, digits, dots, underscores, hyphens, and slashes, and no dot or dot-dot components.";
     } ];
 
+    environment.systemPackages = lib.optional (cfg.adminOrigin != null) relayPackages.${system}.default;
     users.groups.straps-relay = { };
     users.users.straps-relay = {
       isSystemUser = true;
@@ -83,10 +90,16 @@ in
 
     systemd.services.straps-relay = lib.recursiveUpdate serve {
       description = "Straps messaging relay";
+      environment = lib.optionalAttrs (cfg.adminOrigin != null) {
+        STRAPS_RELAY_ADMIN_ORIGIN = cfg.adminOrigin;
+      };
       wantedBy = [ "multi-user.target" ];
       serviceConfig = {
         Restart = "on-failure";
         RestartSec = "5s";
+      } // lib.optionalAttrs (cfg.adminOrigin != null) {
+        RuntimeDirectory = "straps-relay-admin";
+        RuntimeDirectoryMode = "0700";
       };
     };
   };

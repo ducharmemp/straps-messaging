@@ -23,9 +23,7 @@ fn check(name: &str, condition: bool) {
     assert!(condition ^ invert, "check failed: {name}");
 }
 
-#[tokio::test]
-async fn expiry_and_clock_rollback() {
-    const TTL: u64 = 604_800_000;
+async fn start_backend() -> (Backend, tempfile::TempDir, Store, u16) {
     let guard = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = guard.local_addr().unwrap().port();
     let directory = tempfile::tempdir().unwrap();
@@ -51,6 +49,13 @@ async fn expiry_and_clock_rollback() {
     })
     .await
     .unwrap();
+    (_backend, directory, store, port)
+}
+
+#[tokio::test]
+async fn expiry_and_clock_rollback() {
+    const TTL: u64 = 604_800_000;
+    let (_backend, _directory, store, port) = start_backend().await;
     let route = "00000000000000000000000000000011";
     let id = "00000000000000000000000000000022";
     let old = "00000000000000000000000000000033";
@@ -147,4 +152,204 @@ async fn expiry_and_clock_rollback() {
         .await
         .unwrap();
     check("prune-removed", count == 0);
+}
+
+fn pair(n: u32) -> serde_json::Value {
+    let route = |d, direction| {
+        serde_json::json!({
+            "id": format!("{:032x}", n * 2 + d), "pair": format!("{n:032x}"), "direction": direction,
+            "send_sha256": format!("{:064x}", n * 4 + d * 2), "receive_sha256": format!("{:064x}", n * 4 + d * 2 + 1),
+        })
+    };
+    serde_json::json!([route(0u32, "editor-to-app"), route(1, "app-to-editor")])
+}
+
+fn config(routes: serde_json::Value) -> crate::config::Config {
+    crate::config::Config::parse(
+        serde_json::json!({"listen":"127.0.0.1:0", "routes":routes})
+            .to_string()
+            .as_bytes(),
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn live_registration() {
+    use crate::live::{Live, WriteError};
+    use std::time::Instant;
+    let deadline = Instant::now() + Duration::from_secs(120);
+    check(
+        "live-error-status",
+        crate::admin::write_status(WriteError::Unavailable("unconfirmed".into())).as_u16() == 503
+            && crate::admin::write_status(WriteError::Conflict).as_u16() == 409
+            && crate::admin::write_status(WriteError::Denied).as_u16() == 403,
+    );
+    let (_backend, _directory, store, port) = start_backend().await;
+    let base = config(pair(1));
+    check(
+        "live-missing",
+        Live::open(base.clone(), store.clone()).await.is_err(),
+    );
+    store.register(&base.registry(), true).await.unwrap();
+    let mut extra = pair(1);
+    extra
+        .as_array_mut()
+        .unwrap()
+        .extend(pair(2).as_array().unwrap().clone());
+    check(
+        "live-legacy-omitted-pair",
+        Live::open(config(extra), store.clone()).await.is_err(),
+    );
+    let live = Live::open(base.clone(), store.clone()).await.unwrap();
+    let before = live.snapshot();
+    let independent = Live::open(base.clone(), store.clone()).await.unwrap();
+    let two = pair(2).to_string();
+    check(
+        "live-expired-enroll",
+        live.replace_approver(None, Some("expired"), Some(Instant::now()))
+            .await
+            == Err(WriteError::Denied),
+    );
+    live.replace_approver(None, Some("first"), Some(deadline))
+        .await
+        .unwrap();
+    independent
+        .replace_approver(Some("first"), None, None)
+        .await
+        .unwrap();
+    check(
+        "live-revoked-before-commit",
+        live.approve(&two, "first", "incremented", deadline).await == Err(WriteError::Denied)
+            && live.snapshot().routes.len() == 2
+            && live.approver().await.unwrap().is_none(),
+    );
+    live.replace_approver(None, Some("first"), Some(deadline))
+        .await
+        .unwrap();
+    check(
+        "live-expired-approval",
+        live.approve(&two, "first", "expired", Instant::now()).await == Err(WriteError::Denied),
+    );
+    store
+        .lose_commit_reply
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    check(
+        "live-lost-reply",
+        live.approve(&two, "first", "incremented", deadline)
+            .await
+            .is_ok()
+            && live.approver().await.unwrap().as_deref() == Some("incremented"),
+    );
+    check(
+        "live-published",
+        before.routes.len() == 2 && live.snapshot().routes.len() == 4,
+    );
+    let version = store.registry().await.unwrap()["version"].clone();
+    check(
+        "live-retry",
+        live.approve(&two, "incremented", "incremented", deadline)
+            .await
+            .is_ok()
+            && store.registry().await.unwrap()["version"] == version,
+    );
+    let mut altered = pair(2);
+    altered[0]["send_sha256"] = serde_json::json!("a".repeat(64));
+    check(
+        "live-retry-conflict",
+        live.approve(&altered.to_string(), "incremented", "unused", deadline)
+            .await
+            == Err(WriteError::Conflict),
+    );
+    check(
+        "live-static-retry",
+        live.approve(&pair(1).to_string(), "incremented", "unused", deadline)
+            .await
+            == Err(WriteError::Conflict),
+    );
+    let mut clash = pair(3);
+    clash[0]["send_sha256"] = pair(2)[1]["receive_sha256"].clone();
+    check(
+        "live-cross-digest",
+        live.approve(&clash.to_string(), "incremented", "unused", deadline)
+            .await
+            == Err(WriteError::Conflict),
+    );
+    let (a, b) = tokio::join!(
+        live.replace_approver(Some("incremented"), Some("first"), Some(deadline)),
+        independent.replace_approver(Some("incremented"), Some("second"), Some(deadline))
+    );
+    check("live-approver-cas", a.is_ok() ^ b.is_ok());
+    let winner = if a.is_ok() { "first" } else { "second" };
+    check(
+        "live-approver-read",
+        live.approver().await.unwrap().as_deref() == Some(winner),
+    );
+    let three = pair(3).to_string();
+    let four = pair(4).to_string();
+    let (a, b) = tokio::join!(
+        live.approve(&three, winner, winner, deadline),
+        independent.approve(&four, winner, winner, deadline)
+    );
+    check("live-independent-commits", a.is_ok() && b.is_ok());
+    let mut updated = pair(1);
+    updated[0]["send_sha256"] = serde_json::json!("f".repeat(64));
+    updated
+        .as_array_mut()
+        .unwrap()
+        .extend(pair(5).as_array().unwrap().clone());
+    let restarted = Live::open(config(updated.clone()), store.clone())
+        .await
+        .unwrap();
+    check(
+        "live-restart",
+        restarted.snapshot().routes.len() == 10
+            && restarted.approver().await.unwrap().as_deref() == Some(winner),
+    );
+    check(
+        "live-omission",
+        Live::open(base, store.clone()).await.is_err(),
+    );
+    check(
+        "live-clear",
+        restarted
+            .replace_approver(Some(winner), None, None)
+            .await
+            .is_ok()
+            && restarted.approver().await.unwrap().is_none(),
+    );
+    let mut conn = redis::Client::open(format!("redis://127.0.0.1:{port}/"))
+        .unwrap()
+        .get_multiplexed_async_connection()
+        .await
+        .unwrap();
+    redis::cmd("HDEL")
+        .arg("straps-relay:v1:registry")
+        .arg(format!("pair:{:032x}", 2))
+        .query_async::<i64>(&mut conn)
+        .await
+        .unwrap();
+    check(
+        "live-damaged-restart",
+        Live::open(config(updated), store.clone()).await.is_err(),
+    );
+    check(
+        "live-damaged-write",
+        matches!(
+            restarted
+                .approve(&pair(6).to_string(), winner, winner, deadline)
+                .await,
+            Err(WriteError::Unavailable(_))
+        ) && restarted
+            .replace_approver(None, Some("first"), Some(deadline))
+            .await
+            .is_err(),
+    );
+    redis::cmd("HSET")
+        .arg("straps-relay:v1:registry")
+        .arg("approver")
+        .arg("x".repeat(65537))
+        .query_async::<i64>(&mut conn)
+        .await
+        .unwrap();
+    check("live-oversized-field", store.registry().await.is_err());
 }
