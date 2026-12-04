@@ -26,6 +26,15 @@ Pass the `editor` object on stdin to `straps-message-client --state "$state" ini
 
 Install this repository as a Neovim plugin and call `require('straps_messenger').setup()`. By default the plugin runs `straps-message-client` from `PATH` with the state directory `stdpath('state') .. '/straps-messenger'`, which is `~/.local/state/nvim/straps-messenger` unless `XDG_STATE_HOME` or `NVIM_APPNAME` changes it. Pass `helper` as a command name or an absolute path, and `state` as an absolute path, to override them: `setup({ helper = '/absolute/path/to/straps-message-client', state = '/absolute/path/to/state' })`. Setup creates the state directory's parent; the helper creates the state directory itself with mode 0700. Fetch the next relay envelope with `:MessengerReceive`. Reopen saved messages with `:MessengerInbox` or use `:MessengerInbox 16` for the next page. Open a composer with `:MessengerDraft` or `:MessengerReply <message-id>`. Use `:MessengerSend` to review and approve the outgoing text. See [the Android build instructions](https://github.com/ducharmemp/straps-messaging-android#toolchain).
 
+## Contact the paired Android app from Straps
+
+Enable `agent_messages = true` in your existing `require('straps_messenger').setup({...})` options. Load Straps before setup and rebuild `straps-message-client` for the new commands. The option defaults to off. `ask_user` continues to ask in Neovim.
+
+- Use `message_app(text)` for an occasional update that needs no answer. Success means the relay accepted the message. The app does not send push notifications; tap **Refresh** on Android to fetch it.
+- Use `ask_app(question, context, choices?)` for a decision you can make from the phone. Include enough context to answer away from the editor. Reply to the question in the app; choices are suggestions and free text works. Straps waits for the first saved reply to that message ID. The reply supplies data to the tool and cannot approve a separate tool call.
+
+Keep Neovim open while waiting. `:StrapsStop` ends the wait without recalling a submitted message. A restart does not resume the question. If the helper cannot confirm relay acceptance, avoid sending the same text as a new message: the original envelope may still be pending. Use `:MessengerRetry` only if you intend to submit **all** pending messages under their original IDs. Retry does not resume an interrupted `ask_app` wait.
+
 ## Message protocol v1
 
 The Rust client and Android app exchange encrypted envelopes. The relay accepts the compact envelope as an opaque HTTP body.
@@ -60,7 +69,7 @@ If a key is compromised, clients must reject envelopes under it. Provision a fre
 
 ## Run the component tests
 
-Run the Rust tests using [the Rust README](rust/README.md) and the relay tests using [the relay README](relay/README.md). From the repository root, run the Neovim plugin tests:
+Run the Rust tests using [the Rust README](rust/README.md) and the relay tests using [the relay README](relay/README.md). The plugin tests load Straps from a sibling `../straps` checkout. Set `STRAPS_ROOT` to its absolute path if it lives elsewhere. From the repository root, run:
 
 ```sh
 ref=github:NixOS/nixpkgs/332be32d7d0c4a8958a51915e145e99171b16107

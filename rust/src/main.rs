@@ -385,7 +385,7 @@ impl Relay for Http {
     }
 }
 
-fn reserve(store: &Store, state: &mut State, payload: &Payload) -> Result<()> {
+fn reserve(store: &Store, state: &mut State, payload: &Payload) -> Result<usize> {
     payload.validate()?;
     if state.reservations >= LIMIT || state.pending.len() >= RECORD_LIMIT {
         return Err("send reservation or pending bound reached; provision a new pair".into());
@@ -399,18 +399,38 @@ fn reserve(store: &Store, state: &mut State, payload: &Payload) -> Result<()> {
         payload,
     )?;
     state.pending.push(Pending { id, envelope });
-    store.save(state)
+    store.save(state)?;
+    Ok(state.pending.len() - 1)
+}
+
+fn submit(
+    store: &Store,
+    state: &mut State,
+    relay: &mut impl Relay,
+    index: usize,
+) -> Result<String> {
+    relay.put(&state.pending[index])?;
+    let sent = state.pending.remove(index);
+    store.save(state)?;
+    Ok(sent.id)
 }
 
 fn retry(store: &Store, state: &mut State, relay: &mut impl Relay) -> Result<()> {
-    while let Some(pending) = state.pending.first() {
-        relay.put(pending)?;
-        state.pending.remove(0);
-        store.save(state)?;
+    while !state.pending.is_empty() {
+        submit(store, state, relay, 0)?;
     }
     Ok(())
 }
 
+fn send_tracked(
+    store: &Store,
+    state: &mut State,
+    relay: &mut impl Relay,
+    index: usize,
+) -> Result<serde_json::Value> {
+    let id = submit(store, state, relay, index)?;
+    Ok(serde_json::json!({"status":"sent","id":id}))
+}
 fn receive(store: &Store, state: &mut State, relay: &mut impl Relay) -> Result<serde_json::Value> {
     for _ in 0..RECORD_LIMIT {
         let Some(head) = relay.peek()? else {
@@ -501,6 +521,31 @@ fn input() -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+impl Message {
+    fn validate(&self) -> Result<()> {
+        if self.text.len() > MAX_TEXT
+            || !valid_hex(&self.id, 32)
+            || self
+                .reply_to
+                .as_deref()
+                .is_some_and(|id| !valid_hex(id, 32))
+        {
+            return Err("invalid saved inbox record".into());
+        }
+        Ok(())
+    }
+}
+
+fn reply(state: &State, id: &str) -> Result<serde_json::Value> {
+    let record = state
+        .inbox
+        .iter()
+        .find(|m| m.reply_to.as_deref() == Some(id));
+    if let Some(message) = record {
+        message.validate()?;
+    }
+    Ok(serde_json::to_value(record)?)
+}
 fn inbox_page(state: &State, offset: usize) -> Result<serde_json::Value> {
     let page: Vec<_> = state
         .inbox
@@ -509,15 +554,8 @@ fn inbox_page(state: &State, offset: usize) -> Result<serde_json::Value> {
         .skip(offset)
         .take(INBOX_PAGE_SIZE)
         .collect();
-    if page.iter().any(|message| {
-        message.text.len() > MAX_TEXT
-            || !valid_hex(&message.id, 32)
-            || message
-                .reply_to
-                .as_deref()
-                .is_some_and(|id| !valid_hex(id, 32))
-    }) {
-        return Err("invalid saved inbox record".into());
+    for message in &page {
+        message.validate()?;
     }
     Ok(serde_json::to_value(page)?)
 }
@@ -533,23 +571,23 @@ fn inbox_offset(value: &str) -> Result<usize> {
 fn run() -> Result<serde_json::Value> {
     let args: Vec<_> = env::args().skip(1).collect();
     if args.len() < 3 || args[0] != "--state" {
-        return Err("usage: straps-message-client --state DIR init|send|retry|receive|inbox [OFFSET]|provision ORIGIN LISTEN".into());
+        return Err("usage: straps-message-client --state DIR init|send|send-tracked|retry|receive|inbox [OFFSET]|reply ID|provision ORIGIN LISTEN".into());
     }
     if args[2] == "provision" && args.len() == 5 {
         return provision(&args[3], &args[4]);
     }
-    let offset = match &args[3..] {
-        [] => 0,
-        [offset] if args[2] == "inbox" => inbox_offset(offset)?,
+    let cmd = args[2].as_str();
+    let offset = match (cmd, &args[3..]) {
+        ("inbox", [offset]) => inbox_offset(offset)?,
+        ("reply", [id]) if valid_hex(id, 32) => 0,
+        ("reply", _) => {
+            return Err("reply requires one 32-character lowercase hexadecimal ID".into());
+        }
+        ("init" | "send" | "send-tracked" | "retry" | "receive" | "inbox", []) => 0,
+        (_, []) => return Err("unknown command".into()),
         _ => return Err("unexpected arguments".into()),
     };
-    if !matches!(
-        args[2].as_str(),
-        "init" | "send" | "retry" | "receive" | "inbox"
-    ) {
-        return Err("unknown command".into());
-    }
-    let bytes = if matches!(args[2].as_str(), "init" | "send" | "retry") {
+    let bytes = if matches!(cmd, "init" | "send" | "send-tracked" | "retry") {
         input()?
     } else {
         Vec::new()
@@ -563,18 +601,25 @@ fn run() -> Result<serde_json::Value> {
         return Ok(serde_json::json!({"status":"initialized"}));
     }
     let mut state = store.load()?;
-    if args[2] == "inbox" {
-        return inbox_page(&state, offset);
-    }
-    if args[2] == "send" {
-        reserve(&store, &mut state, &serde_json::from_slice(&bytes)?)?;
-    }
-    let mut http = Http::new(&state.pairing)?;
-    if args[2] == "receive" {
-        receive(&store, &mut state, &mut http)
-    } else {
-        retry(&store, &mut state, &mut http)?;
-        Ok(serde_json::json!({"status":"sent","pending":state.pending.len()}))
+    match cmd {
+        "inbox" => inbox_page(&state, offset),
+        "reply" => reply(&state, &args[3]),
+        "receive" => {
+            let mut http = Http::new(&state.pairing)?;
+            receive(&store, &mut state, &mut http)
+        }
+        _ => {
+            if matches!(cmd, "send" | "send-tracked") {
+                let index = reserve(&store, &mut state, &serde_json::from_slice(&bytes)?)?;
+                if cmd == "send-tracked" {
+                    let mut http = Http::new(&state.pairing)?;
+                    return send_tracked(&store, &mut state, &mut http, index);
+                }
+            }
+            let mut http = Http::new(&state.pairing)?;
+            retry(&store, &mut state, &mut http)?;
+            Ok(serde_json::json!({"status":"sent","pending":state.pending.len()}))
+        }
     }
 }
 

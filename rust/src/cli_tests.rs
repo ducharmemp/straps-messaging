@@ -169,6 +169,11 @@ fn lifecycle() {
         fake.committed_before_ack && store.load().unwrap().inbox.len() == 1,
     );
     state = store.load().unwrap();
+    check(
+        "reply-after-ack-error",
+        reply(&state, payload.reply_to.as_deref().unwrap()).unwrap()
+            == serde_json::json!({"id":id,"text":payload.text,"reply_to":payload.reply_to}),
+    );
     fake.fail_ack = false;
     receive(&store, &mut state, &mut fake).unwrap();
     check(
@@ -220,6 +225,47 @@ fn lifecycle() {
     );
 }
 
+#[test]
+fn tracked_send_isolates_pending() {
+    let temp = Temp::new();
+    let store = Store::open(&temp.0).unwrap();
+    store.init(pairings().0).unwrap();
+    let mut state = store.load().unwrap();
+    let payload = Payload {
+        text: "request".into(),
+        reply_to: None,
+    };
+    reserve(&store, &mut state, &payload).unwrap();
+    let old = serde_json::to_value(&state.pending).unwrap();
+    let index = reserve(&store, &mut state, &payload).unwrap();
+    let saved = store.load().unwrap();
+    let new = &saved.pending[1];
+    let mut fake = Fake::new(&store);
+    fake.fail_put = true;
+    check(
+        "tracked-error",
+        send_tracked(&store, &mut state, &mut fake, index).is_err(),
+    );
+    check(
+        "tracked-error-retained",
+        serde_json::to_value(store.load().unwrap().pending).unwrap()
+            == serde_json::to_value(saved.pending.as_slice()).unwrap(),
+    );
+    fake.fail_put = false;
+    let status = send_tracked(&store, &mut state, &mut fake, index).unwrap();
+    check(
+        "tracked-status",
+        status == serde_json::json!({"status":"sent","id":new.id}),
+    );
+    check(
+        "tracked-submitted",
+        fake.puts == vec![(new.id.clone(), new.envelope.clone()); 2],
+    );
+    check(
+        "tracked-older-retained",
+        serde_json::to_value(store.load().unwrap().pending).unwrap() == old,
+    );
+}
 #[test]
 fn parses_decimal_offsets() {
     check(
@@ -280,6 +326,14 @@ fn inbox_pages_preserve_replay_history() {
     );
     state = store.load().unwrap();
     check("inbox-first-page", inbox_page(&state, 0).unwrap() == newest);
+    check(
+        "reply-first-buried",
+        reply(&state, &"c".repeat(32)).unwrap()["id"] == format!("{:032x}", 0),
+    );
+    check(
+        "reply-no-match",
+        reply(&state, &state.inbox[0].id).unwrap().is_null(),
+    );
     let older = inbox_page(&state, 16).unwrap();
     check(
         "inbox-older-page",
@@ -331,6 +385,7 @@ fn counterfactuals() {
         "consumed-before-encrypt",
         "ack-failure",
         "commit-before-ack",
+        "reply-after-ack-error",
         "dedup",
         "id-mismatch",
         "invalid-left-queued",
@@ -344,10 +399,23 @@ fn counterfactuals() {
     .map(|name| ("cli_tests::lifecycle", name))
     .chain(
         [
+            "tracked-error",
+            "tracked-error-retained",
+            "tracked-status",
+            "tracked-submitted",
+            "tracked-older-retained",
+        ]
+        .into_iter()
+        .map(|name| ("cli_tests::tracked_send_isolates_pending", name)),
+    )
+    .chain(
+        [
             "receive-page-size",
             "receive-page-order",
             "receive-page-escapes",
             "inbox-first-page",
+            "reply-first-buried",
+            "reply-no-match",
             "inbox-older-page",
             "inbox-past-end",
             "inbox-old-replay",
