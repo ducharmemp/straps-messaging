@@ -82,7 +82,7 @@ fn cases() -> Vec<(String, bool)> {
     for (name, json) in [("missing", r#"{"text":"a"}"#), ("null", r#"{"text":"a","from":null}"#), ("number", r#"{"text":"a","from":1}"#), ("duplicate", r#"{"text":"a","from":"x","from":"y"}"#), ("unknown", r#"{"text":"a","from":"x","title":"x"}"#)] {
         check(&format!("v2_from_{name}"), decode(&key, &context, &seal(v2_header.as_bytes(), json.as_bytes())).is_err());
     }
-    for (name, fixture) in [("v1_vector", include_str!("../../fixtures/known-answer.json")), ("v2_vector", include_str!("../../fixtures/known-answer-v2.json"))] {
+    for (name, fixture) in [("v1_vector", include_str!("fixtures/known-answer.json")), ("v2_vector", include_str!("fixtures/known-answer-v2.json"))] {
         let vector: serde_json::Value = serde_json::from_str(fixture).unwrap();
         let decoded = decode(&key_from_hex(vector["key"].as_str().unwrap()).unwrap(), &serde_json::from_value(vector["context"].clone()).unwrap(), vector["envelope"].as_str().unwrap()).unwrap();
         check(name, serde_json::to_value(decoded).unwrap() == vector["payload"]);

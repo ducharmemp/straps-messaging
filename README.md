@@ -7,7 +7,7 @@ This repository contains the Straps Neovim plugin, shared message protocol, and 
 | `lua/` | Neovim inbox and message composer |
 | `relay/` | Opaque message queue service backed by Apache Kvrocks |
 | `rust/` | Editor client helper and Rust codec |
-| `fixtures/` | Protocol test data |
+| `rust/tests/fixtures/` | Protocol test data |
 
 ## Deploy the relay on NixOS
 
@@ -81,4 +81,4 @@ ref=github:NixOS/nixpkgs/332be32d7d0c4a8958a51915e145e99171b16107
 nix shell "$ref#python3" "$ref#neovim" -c python3 tests/plugin/run.py
 ```
 
-`fixtures/known-answer.json` and `fixtures/known-answer-v2.json` contain v1 and v2 protocol test vectors with public test keys. The component suites do not run a message exchange against the Android app.
+`rust/tests/fixtures/known-answer.json` and `rust/tests/fixtures/known-answer-v2.json` contain v1 and v2 protocol test vectors with public test keys. The component suites do not run a message exchange against the Android app.
