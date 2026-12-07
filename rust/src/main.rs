@@ -55,6 +55,8 @@ struct Message {
     text: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     reply_to: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    from: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -385,6 +387,13 @@ impl Relay for Http {
     }
 }
 
+fn send_input(bytes: &[u8], cmd: &str, pairing: &Pairing) -> Result<Payload> {
+    let payload: Payload = serde_json::from_slice(bytes)?;
+    if payload.from.is_some() && !(cmd == "send-tracked" && pairing.role == "editor") {
+        return Err("from requires an editor send-tracked command".into());
+    }
+    Ok(payload)
+}
 fn reserve(store: &Store, state: &mut State, payload: &Payload) -> Result<usize> {
     payload.validate()?;
     if state.reservations >= LIMIT || state.pending.len() >= RECORD_LIMIT {
@@ -450,6 +459,7 @@ fn receive(store: &Store, state: &mut State, relay: &mut impl Relay) -> Result<s
                 id: head.id,
                 text: payload.text,
                 reply_to: payload.reply_to,
+                from: payload.from,
             });
             store.save(state)?;
         } else {
@@ -522,9 +532,12 @@ fn input() -> Result<Vec<u8>> {
 }
 
 impl Message {
-    fn validate(&self) -> Result<()> {
+    fn validate(&self, pairing: &Pairing) -> Result<()> {
         if self.text.len() > MAX_TEXT
             || !valid_hex(&self.id, 32)
+            || self.from.as_deref().is_some_and(|s| {
+                pairing.role != "app" || !straps_message_client::valid_from(s)
+            })
             || self
                 .reply_to
                 .as_deref()
@@ -542,7 +555,7 @@ fn reply(state: &State, id: &str) -> Result<serde_json::Value> {
         .iter()
         .find(|m| m.reply_to.as_deref() == Some(id));
     if let Some(message) = record {
-        message.validate()?;
+        message.validate(&state.pairing)?;
     }
     Ok(serde_json::to_value(record)?)
 }
@@ -555,7 +568,7 @@ fn inbox_page(state: &State, offset: usize) -> Result<serde_json::Value> {
         .take(INBOX_PAGE_SIZE)
         .collect();
     for message in &page {
-        message.validate()?;
+        message.validate(&state.pairing)?;
     }
     Ok(serde_json::to_value(page)?)
 }
@@ -610,7 +623,8 @@ fn run() -> Result<serde_json::Value> {
         }
         _ => {
             if matches!(cmd, "send" | "send-tracked") {
-                let index = reserve(&store, &mut state, &serde_json::from_slice(&bytes)?)?;
+                let payload = send_input(&bytes, cmd, &state.pairing)?;
+                let index = reserve(&store, &mut state, &payload)?;
                 if cmd == "send-tracked" {
                     let mut http = Http::new(&state.pairing)?;
                     return send_tracked(&store, &mut state, &mut http, index);

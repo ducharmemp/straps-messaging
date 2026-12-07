@@ -101,6 +101,7 @@ fn lifecycle() {
     let payload = Payload {
         text: "message".into(),
         reply_to: Some("a".repeat(32)),
+        from: None,
     };
     reserve(&store, &mut state, &payload).unwrap();
     check(
@@ -138,6 +139,7 @@ fn lifecycle() {
     let oversized = Payload {
         text: "\0".repeat(8192),
         reply_to: None,
+        from: None,
     };
     check(
         "encode-failure",
@@ -234,6 +236,7 @@ fn tracked_send_isolates_pending() {
     let payload = Payload {
         text: "request".into(),
         reply_to: None,
+        from: None,
     };
     reserve(&store, &mut state, &payload).unwrap();
     let old = serde_json::to_value(&state.pending).unwrap();
@@ -267,6 +270,41 @@ fn tracked_send_isolates_pending() {
     );
 }
 #[test]
+fn titled_send_and_receive() {
+    let temp = Temp::new();
+    let store = Store::open(&temp.0).unwrap();
+    let (editor, app) = pairings();
+    let bytes = br#"{"text":"message","from":"session title"}"#;
+    check("ordinary-editor-from", send_input(bytes, "send", &editor).is_err());
+    check("tracked-app-from", send_input(bytes, "send-tracked", &app).is_err());
+    check("ordinary-app-from", send_input(bytes, "send", &app).is_err());
+    check("tracked-null-from", send_input(br#"{"text":"message","from":null}"#, "send-tracked", &editor).is_err());
+    let untitled = br#"{"text":"message"}"#;
+    check("untitled-still-accepted", [&editor, &app].iter().all(|p| ["send", "send-tracked"].iter().all(|cmd| send_input(untitled, cmd, p).is_ok())));
+    let payload = send_input(bytes, "send-tracked", &editor).unwrap();
+    check("tracked-editor-from", payload.from.as_deref() == Some("session title"));
+    store.init(app).unwrap();
+    let mut state = store.load().unwrap();
+    let legacy = serde_json::json!({"id":"a".repeat(32),"text":"old"});
+    state.inbox.push(serde_json::from_value(legacy.clone()).unwrap());
+    let id = "b".repeat(32);
+    let mut fake = Fake::new(&store);
+    fake.heads.push_back(Head {
+        envelope: encode(&key_from_hex(&editor.send.key).unwrap(), &editor.context(&id, true), &payload).unwrap(),
+        ack: "c".repeat(32), id: id.clone(),
+    });
+    let page = receive(&store, &mut state, &mut fake).unwrap();
+    check("receive-from", page[0] == serde_json::json!({"from":"session title","id":id,"text":"message"}));
+    let mut saved = store.load().unwrap();
+    check("saved-inbox-from", inbox_page(&saved, 0).unwrap() == page);
+    check("legacy-record", page[1] == legacy);
+    saved.inbox[1].from = Some("invalid\n".into());
+    check("invalid-saved-from", inbox_page(&saved, 0).is_err());
+    saved.inbox[1].from = Some("title".into());
+    saved.pairing = editor;
+    check("editor-saved-from", inbox_page(&saved, 0).is_err());
+}
+#[test]
 fn parses_decimal_offsets() {
     check(
         "offset-decimal",
@@ -295,6 +333,7 @@ fn inbox_pages_preserve_replay_history() {
     let payload = Payload {
         text,
         reply_to: Some("c".repeat(32)),
+        from: None,
     };
     let head = |number: u32| {
         let id = format!("{number:032x}");
@@ -424,6 +463,7 @@ fn counterfactuals() {
         .into_iter()
         .map(|name| ("cli_tests::inbox_pages_preserve_replay_history", name)),
     )
+    .chain(["ordinary-editor-from", "tracked-app-from", "ordinary-app-from", "tracked-null-from", "untitled-still-accepted", "tracked-editor-from", "receive-from", "saved-inbox-from", "legacy-record", "invalid-saved-from", "editor-saved-from"].into_iter().map(|name| ("cli_tests::titled_send_and_receive", name)))
     .chain(
         ["offset-decimal", "offset-nondigits", "offset-overflow"]
             .into_iter()

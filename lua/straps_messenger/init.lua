@@ -208,8 +208,20 @@ local function app_text(text)
   return text
 end
 
+local utf_range = vim.lpeg.utfR
+local title_pattern = (utf_range(0x20, 0x7e) + utf_range(0x80, 0xd7ff) + utf_range(0xe000, 0x10ffff)) ^ 1 * -1
+
+local function sender_title(buf)
+  if type(buf) == 'number' and buf > 0 and vim.api.nvim_buf_is_valid(buf) and vim.bo[buf].buftype == '' then
+    local path = vim.api.nvim_buf_get_name(buf)
+    local title = path ~= '' and require('straps.state').session_title(path)
+    if type(title) == 'string' and #title <= 8192 and title_pattern:match(title) then return title end
+  end
+  return 'Untitled task'
+end
+
 local function submit(ctx, settings, text)
-  local body = vim.json.encode({ text = app_text(text) })
+  local body = vim.json.encode({ text = app_text(text), from = sender_title(ctx.bufnr) })
   assert(#body <= 49152, 'Message exceeds the 49152-byte JSON payload limit')
   local output, err = helper(ctx, settings, 'send-tracked', body)
   local ok, receipt = pcall(vim.json.decode, output or '')

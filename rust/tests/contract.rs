@@ -39,6 +39,7 @@ fn cases() -> Vec<(String, bool)> {
     let payload = Payload {
         text: "hello 🦀\n".into(),
         reply_to: Some("a".repeat(32)),
+        from: None,
     };
     let envelope = encode(&key, &context, &payload).unwrap();
     let parts: Vec<String> = envelope.split('.').map(String::from).collect();
@@ -61,6 +62,31 @@ fn cases() -> Vec<(String, bool)> {
             && B64.decode(&parts[2]).unwrap().len() == 12
             && B64.decode(&parts[4]).unwrap().len() == 16,
     );
+    let v2_header = header_text.replace("\"v\":1", "\"v\":2");
+    let titled = Payload { from: Some("é".repeat(4096)), ..payload.clone() };
+    let titled_json = serde_json::to_vec(&titled).unwrap();
+    let titled_wire = encode(&key, &context, &titled).unwrap();
+    let protected: serde_json::Value = serde_json::from_slice(&B64.decode(titled_wire.split('.').next().unwrap()).unwrap()).unwrap();
+    check("v2_version", protected["v"] == 2 && protected.get("from").is_none());
+    check("v2_boundary", decode(&key, &context, &titled_wire).unwrap() == titled);
+    check("v1_forbids_from", decode(&key, &context, &seal(&header, &titled_json)).is_err());
+    let reverse = Context { direction: "app-to-editor".into(), ..context.clone() };
+    let reverse_header = v2_header.replace("editor-to-app", "app-to-editor");
+    check("v2_decode_direction", decode(&key, &reverse, &seal(reverse_header.as_bytes(), &titled_json)).is_err());
+    check("v2_encode_direction", encode(&key, &reverse, &titled).is_err());
+    for (name, from) in [("empty", String::new()), ("nul", "a\0b".into()), ("newline", "a\nb".into()), ("del", "a\x7fb".into()), ("oversize", "é".repeat(4096) + "a")] {
+        let bad = Payload { from: Some(from), ..payload.clone() };
+        check(&format!("v2_encode_{name}"), encode(&key, &context, &bad).is_err());
+        check(&format!("v2_decode_{name}"), decode(&key, &context, &seal(v2_header.as_bytes(), &serde_json::to_vec(&bad).unwrap())).is_err());
+    }
+    for (name, json) in [("missing", r#"{"text":"a"}"#), ("null", r#"{"text":"a","from":null}"#), ("number", r#"{"text":"a","from":1}"#), ("duplicate", r#"{"text":"a","from":"x","from":"y"}"#), ("unknown", r#"{"text":"a","from":"x","title":"x"}"#)] {
+        check(&format!("v2_from_{name}"), decode(&key, &context, &seal(v2_header.as_bytes(), json.as_bytes())).is_err());
+    }
+    for (name, fixture) in [("v1_vector", include_str!("../../fixtures/known-answer.json")), ("v2_vector", include_str!("../../fixtures/known-answer-v2.json"))] {
+        let vector: serde_json::Value = serde_json::from_str(fixture).unwrap();
+        let decoded = decode(&key_from_hex(vector["key"].as_str().unwrap()).unwrap(), &serde_json::from_value(vector["context"].clone()).unwrap(), vector["envelope"].as_str().unwrap()).unwrap();
+        check(name, serde_json::to_value(decoded).unwrap() == vector["payload"]);
+    }
     check("wrong_key", decode(&[8; 32], &context, &envelope).is_err());
     for field in ["pair", "route", "mid", "direction"] {
         let mut trusted = context.clone();
@@ -104,6 +130,7 @@ fn cases() -> Vec<(String, bool)> {
             serde_json::to_string(&Payload {
                 text: "é".repeat(4097),
                 reply_to: None,
+                from: None,
             })
             .unwrap(),
         ),
@@ -140,7 +167,7 @@ fn cases() -> Vec<(String, bool)> {
             header_text.replacen('{', "{\"v\":1,", 1),
         ),
         ("header_float", header_text.replace("\"v\":1", "\"v\":1.0")),
-        ("header_version", header_text.replace("\"v\":1", "\"v\":2")),
+        ("header_version", header_text.replace("\"v\":1", "\"v\":3")),
         ("header_null", header_text.replace("\"v\":1", "\"v\":null")),
         (
             "header_algorithm",
@@ -216,6 +243,7 @@ fn cases() -> Vec<(String, bool)> {
             &Payload {
                 text: "é".repeat(4097),
                 reply_to: None,
+                from: None,
             },
         )
         .is_err(),
@@ -223,6 +251,7 @@ fn cases() -> Vec<(String, bool)> {
     let boundary = Payload {
         text: "é".repeat(4096),
         reply_to: None,
+        from: None,
     };
     check(
         "text_boundary",
@@ -231,6 +260,7 @@ fn cases() -> Vec<(String, bool)> {
     let escapes = Payload {
         text: "\0".repeat(MAX_TEXT),
         reply_to: None,
+        from: None,
     };
     check(
         "conjunctive_limit",

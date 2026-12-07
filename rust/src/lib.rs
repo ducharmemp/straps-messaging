@@ -43,6 +43,8 @@ pub struct Payload {
     pub text: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reply_to: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -51,6 +53,8 @@ struct PayloadFields {
     text: String,
     #[serde(default, deserialize_with = "present_string")]
     reply_to: Option<String>,
+    #[serde(default, deserialize_with = "present_string")]
+    from: Option<String>,
 }
 
 macro_rules! object_deserialize {
@@ -131,9 +135,16 @@ impl Context {
     }
 }
 
+pub fn valid_from(value: &str) -> bool {
+    !value.is_empty() && value.len() <= MAX_TEXT && !value.bytes().any(|b| b.is_ascii_control())
+}
+
 impl Payload {
     pub fn validate(&self) -> Result<()> {
-        if self.text.len() <= MAX_TEXT && self.reply_to.as_deref().is_none_or(id) {
+        if self.text.len() <= MAX_TEXT
+            && self.reply_to.as_deref().is_none_or(id)
+            && self.from.as_deref().is_none_or(valid_from)
+        {
             Ok(())
         } else {
             Err(Error)
@@ -142,11 +153,11 @@ impl Payload {
 }
 
 impl Header {
-    fn new(context: &Context) -> Self {
+    fn new(context: &Context, v: u64) -> Self {
         Self {
             alg: "dir".into(),
             enc: "A256GCM".into(),
-            v: 1,
+            v,
             pair: context.pair.clone(),
             route: context.route.clone(),
             mid: context.mid.clone(),
@@ -157,7 +168,7 @@ impl Header {
     fn validate(&self, context: &Context) -> Result<()> {
         if self.alg == "dir"
             && self.enc == "A256GCM"
-            && self.v == 1
+            && (self.v == 1 || (self.v == 2 && context.direction == "editor-to-app"))
             && self.pair == context.pair
             && self.route == context.route
             && self.mid == context.mid
@@ -189,7 +200,7 @@ fn segment(value: &str) -> Result<Vec<u8>> {
     Ok(decoded)
 }
 
-fn inspect(envelope: &str, context: &Context) -> Result<()> {
+fn inspect(envelope: &str, context: &Context) -> Result<u64> {
     context.validate()?;
     if envelope.len() > MAX_WIRE {
         return Err(Error);
@@ -207,7 +218,8 @@ fn inspect(envelope: &str, context: &Context) -> Result<()> {
         return Err(Error);
     }
     let header: Header = serde_json::from_slice(&header).map_err(|_| Error)?;
-    header.validate(context)
+    header.validate(context)?;
+    Ok(header.v)
 }
 
 pub fn encode(key: &[u8; 32], context: &Context, payload: &Payload) -> Result<String> {
@@ -217,7 +229,9 @@ pub fn encode(key: &[u8; 32], context: &Context, payload: &Payload) -> Result<St
     if bytes.len() > MAX_PAYLOAD {
         return Err(Error);
     }
-    let header = serde_json::to_vec(&Header::new(context)).map_err(|_| Error)?;
+    let header = Header::new(context, if payload.from.is_some() { 2 } else { 1 });
+    header.validate(context)?;
+    let header = serde_json::to_vec(&header).map_err(|_| Error)?;
     let header = JweHeader::from_bytes(&header).map_err(|_| Error)?;
     let encrypter = Dir.encrypter_from_bytes(key).map_err(|_| Error)?;
     let envelope = jwe::serialize_compact(&bytes, &header, &encrypter).map_err(|_| Error)?;
@@ -226,13 +240,16 @@ pub fn encode(key: &[u8; 32], context: &Context, payload: &Payload) -> Result<St
 }
 
 pub fn decode(key: &[u8; 32], context: &Context, envelope: &str) -> Result<Payload> {
-    inspect(envelope, context)?;
+    let version = inspect(envelope, context)?;
     let decrypter = Dir.decrypter_from_bytes(key).map_err(|_| Error)?;
     let (bytes, _) = jwe::deserialize_compact(envelope, &decrypter).map_err(|_| Error)?;
     if bytes.len() > MAX_PAYLOAD {
         return Err(Error);
     }
     let payload: Payload = serde_json::from_slice(&bytes).map_err(|_| Error)?;
+    if payload.from.is_some() != (version == 2) {
+        return Err(Error);
+    }
     payload.validate()?;
     Ok(payload)
 }

@@ -30,6 +30,7 @@ Install this repository as a Neovim plugin and call `require('straps_messenger')
 
 Enable `agent_messages = true` in your existing `require('straps_messenger').setup({...})` options. Load Straps before setup and rebuild `straps-message-client` for the new commands. The option defaults to off. `ask_user` continues to ask in Neovim.
 
+**Update Android before enabling titled sends.** Older Android clients reject v2 and leave the message queued. Both app tools capture the sending session’s durable title at submission. Android shows `From: <title>` or `From: Untitled task` when no usable title exists. Renaming a session affects future messages. `Reply` targets the selected message ID even when titles match.
 - Use `message_app(text)` for an occasional update that needs no answer. Success means the relay accepted the message. The app does not send push notifications; tap **Refresh** on Android to fetch it.
 - Use `ask_app(question, context, choices?)` for a decision you can make from the phone. Include enough context to answer away from the editor. Reply to the question in the app; choices are suggestions and free text works. Straps waits for the first saved reply to that message ID. The reply supplies data to the tool and cannot approve a separate tool call.
 
@@ -43,25 +44,29 @@ The Rust client and Android app exchange encrypted envelopes. The relay accepts 
 
 Use [JWE Compact Serialization (RFC 7516)](https://www.rfc-editor.org/rfc/rfc7516), with `alg=dir` and `enc=A256GCM`. The body is ASCII and contains five dot-separated segments: protected header, encrypted key, initialization vector, ciphertext, and authentication tag. The encrypted-key segment is empty. The other segments use canonical unpadded base64url. Use a 12-byte random initialization vector and 16-byte tag. Authenticate the encoded protected header as JWE additional authenticated data.
 
-The protected header is a UTF-8 JSON object with exactly the following members. All values are strings except `v`, which is the JSON integer `1`.
+The protected header is a UTF-8 JSON object with exactly the following members. All values are strings except `v`, which is a JSON integer.
 
 | Member | Value |
 | --- | --- |
 | `alg` | `dir` |
 | `enc` | `A256GCM` |
-| `v` | `1` |
+| `v` | `1`, or `2` for a titled editor-to-app message |
 | `pair` | Pair identifier, 32 lowercase hexadecimal characters |
 | `route` | Mailbox identifier, 32 lowercase hexadecimal characters |
 | `mid` | HTTP message identifier, 32 lowercase hexadecimal characters |
 | `direction` | `editor-to-app` or `app-to-editor` |
 
-The plaintext is a UTF-8 JSON object containing `text` (a string) and, for a reply, `reply_to` (32 lowercase hexadecimal characters). Omit `reply_to` for messages that are not replies. Reject explicit `null`, duplicate or unknown members, invalid Unicode, trailing data, unsupported headers, and malformed compact encoding. JSON member order is not fixed.
+The v1 plaintext is a UTF-8 JSON object containing `text` (a string) and, for a reply, `reply_to` (32 lowercase hexadecimal characters). Omit `reply_to` for messages that are not replies. Reject explicit `null`, duplicate or unknown members, invalid Unicode, trailing data, unsupported headers, and malformed compact encoding. JSON member order is not fixed.
+
+### Message protocol v2
+
+Version 2 adds one required plaintext member: `from`, a display title of 1 to 8,192 UTF-8 bytes with no ASCII control characters (U+0000–001F or U+007F). Accept v2 only in the `editor-to-app` direction. Version 1 forbids `from`. Ordinary editor sends and Android replies continue to use v1. Pairing documents, relay routes and keys are unchanged.
 
 Each limit applies: at most 65,536 envelope bytes, 1,024 decoded header bytes, 49,152 decoded plaintext JSON bytes, and 8,192 UTF-8 bytes in `text`. JSON escaping can exceed a serialization limit even when the text meets its own limit.
 
 ## Trust and key use
 
-Supply the expected pair, direction, and route from trusted local configuration. Supply the expected message identifier from the HTTP operation. Select the receive key from local configuration. Accept plaintext only after verifying the authentication tag and comparing all four authenticated fields with the expected context. An authenticated envelope grants no permission to start or steer Straps and does not establish freshness. The relay can read all protected header fields. It cannot decrypt `text` or `reply_to` without a direction key.
+Supply the expected pair, direction, and route from trusted local configuration. Supply the expected message identifier from the HTTP operation. Select the receive key from local configuration. Accept plaintext only after verifying the authentication tag and comparing all four authenticated fields with the expected context. An authenticated envelope grants no permission to start or steer Straps and does not establish freshness. The relay can read all protected header fields. It cannot decrypt `text`, `from` or `reply_to` without a direction key.
 
 Provision independent random 32-byte keys for the two directions through an authenticated, confidential channel outside the relay. Pairing import confirms the relay origin and pair identity; confirmation alone cannot authenticate the pairing file. Static keys provide no forward secrecy. The sender must persist a reservation before each encryption and stop after at most 2²⁰ reservations per direction key. Replace keys if reservation state is lost or restored. Retry a submission with the same message identifier and exact saved envelope bytes. Store duplicate detection before acknowledging a message.
 
@@ -76,4 +81,4 @@ ref=github:NixOS/nixpkgs/332be32d7d0c4a8958a51915e145e99171b16107
 nix shell "$ref#python3" "$ref#neovim" -c python3 tests/plugin/run.py
 ```
 
-`fixtures/known-answer.json` records a protocol test vector with a public test key and a fixed initialization vector. The component suites do not run a message exchange against the Android app.
+`fixtures/known-answer.json` and `fixtures/known-answer-v2.json` contain v1 and v2 protocol test vectors with public test keys. The component suites do not run a message exchange against the Android app.
