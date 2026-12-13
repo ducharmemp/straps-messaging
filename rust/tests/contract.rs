@@ -63,29 +63,97 @@ fn cases() -> Vec<(String, bool)> {
             && B64.decode(&parts[4]).unwrap().len() == 16,
     );
     let v2_header = header_text.replace("\"v\":1", "\"v\":2");
-    let titled = Payload { from: Some("é".repeat(4096)), ..payload.clone() };
+    let titled = Payload {
+        from: Some("é".repeat(4096)),
+        ..payload.clone()
+    };
     let titled_json = serde_json::to_vec(&titled).unwrap();
     let titled_wire = encode(&key, &context, &titled).unwrap();
-    let protected: serde_json::Value = serde_json::from_slice(&B64.decode(titled_wire.split('.').next().unwrap()).unwrap()).unwrap();
-    check("v2_version", protected["v"] == 2 && protected.get("from").is_none());
-    check("v2_boundary", decode(&key, &context, &titled_wire).unwrap() == titled);
-    check("v1_forbids_from", decode(&key, &context, &seal(&header, &titled_json)).is_err());
-    let reverse = Context { direction: "app-to-editor".into(), ..context.clone() };
+    let protected: serde_json::Value =
+        serde_json::from_slice(&B64.decode(titled_wire.split('.').next().unwrap()).unwrap())
+            .unwrap();
+    check(
+        "v2_version",
+        protected["v"] == 2 && protected.get("from").is_none(),
+    );
+    check(
+        "v2_boundary",
+        decode(&key, &context, &titled_wire).unwrap() == titled,
+    );
+    check(
+        "v1_forbids_from",
+        decode(&key, &context, &seal(&header, &titled_json)).is_err(),
+    );
+    let reverse = Context {
+        direction: "app-to-editor".into(),
+        ..context.clone()
+    };
     let reverse_header = v2_header.replace("editor-to-app", "app-to-editor");
-    check("v2_decode_direction", decode(&key, &reverse, &seal(reverse_header.as_bytes(), &titled_json)).is_err());
-    check("v2_encode_direction", encode(&key, &reverse, &titled).is_err());
-    for (name, from) in [("empty", String::new()), ("nul", "a\0b".into()), ("newline", "a\nb".into()), ("del", "a\x7fb".into()), ("oversize", "é".repeat(4096) + "a")] {
-        let bad = Payload { from: Some(from), ..payload.clone() };
-        check(&format!("v2_encode_{name}"), encode(&key, &context, &bad).is_err());
-        check(&format!("v2_decode_{name}"), decode(&key, &context, &seal(v2_header.as_bytes(), &serde_json::to_vec(&bad).unwrap())).is_err());
+    check(
+        "v2_decode_direction",
+        decode(
+            &key,
+            &reverse,
+            &seal(reverse_header.as_bytes(), &titled_json),
+        )
+        .is_err(),
+    );
+    check(
+        "v2_encode_direction",
+        encode(&key, &reverse, &titled).is_err(),
+    );
+    for (name, from) in [
+        ("empty", String::new()),
+        ("nul", "a\0b".into()),
+        ("newline", "a\nb".into()),
+        ("del", "a\x7fb".into()),
+        ("oversize", "é".repeat(4096) + "a"),
+    ] {
+        let bad = Payload {
+            from: Some(from),
+            ..payload.clone()
+        };
+        check(
+            &format!("v2_encode_{name}"),
+            encode(&key, &context, &bad).is_err(),
+        );
+        check(
+            &format!("v2_decode_{name}"),
+            decode(
+                &key,
+                &context,
+                &seal(v2_header.as_bytes(), &serde_json::to_vec(&bad).unwrap()),
+            )
+            .is_err(),
+        );
     }
-    for (name, json) in [("missing", r#"{"text":"a"}"#), ("null", r#"{"text":"a","from":null}"#), ("number", r#"{"text":"a","from":1}"#), ("duplicate", r#"{"text":"a","from":"x","from":"y"}"#), ("unknown", r#"{"text":"a","from":"x","title":"x"}"#)] {
-        check(&format!("v2_from_{name}"), decode(&key, &context, &seal(v2_header.as_bytes(), json.as_bytes())).is_err());
+    for (name, json) in [
+        ("missing", r#"{"text":"a"}"#),
+        ("null", r#"{"text":"a","from":null}"#),
+        ("number", r#"{"text":"a","from":1}"#),
+        ("duplicate", r#"{"text":"a","from":"x","from":"y"}"#),
+        ("unknown", r#"{"text":"a","from":"x","title":"x"}"#),
+    ] {
+        check(
+            &format!("v2_from_{name}"),
+            decode(&key, &context, &seal(v2_header.as_bytes(), json.as_bytes())).is_err(),
+        );
     }
-    for (name, fixture) in [("v1_vector", include_str!("fixtures/known-answer.json")), ("v2_vector", include_str!("fixtures/known-answer-v2.json"))] {
+    for (name, fixture) in [
+        ("v1_vector", include_str!("fixtures/known-answer.json")),
+        ("v2_vector", include_str!("fixtures/known-answer-v2.json")),
+    ] {
         let vector: serde_json::Value = serde_json::from_str(fixture).unwrap();
-        let decoded = decode(&key_from_hex(vector["key"].as_str().unwrap()).unwrap(), &serde_json::from_value(vector["context"].clone()).unwrap(), vector["envelope"].as_str().unwrap()).unwrap();
-        check(name, serde_json::to_value(decoded).unwrap() == vector["payload"]);
+        let decoded = decode(
+            &key_from_hex(vector["key"].as_str().unwrap()).unwrap(),
+            &serde_json::from_value(vector["context"].clone()).unwrap(),
+            vector["envelope"].as_str().unwrap(),
+        )
+        .unwrap();
+        check(
+            name,
+            serde_json::to_value(decoded).unwrap() == vector["payload"],
+        );
     }
     check("wrong_key", decode(&[8; 32], &context, &envelope).is_err());
     for field in ["pair", "route", "mid", "direction"] {
@@ -316,6 +384,268 @@ fn counterfactual_assertions() {
             String::from_utf8_lossy(&output.stdout).contains(&format!("{name}\n")),
             "wrong failure: {name}: {}",
             String::from_utf8_lossy(&output.stdout)
+        );
+    }
+}
+
+fn pairing_cases() -> Vec<(String, bool)> {
+    use straps_message_client::{
+        document::{Route, approval_check, canonical_routes, hex, origin},
+        pairing::*,
+        test_support::vector::{known_answer, unhex},
+    };
+    let fixture: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/pairing-known-answer.json")).unwrap();
+    let mut checks = vec![];
+    let mut check = |name: &str, valid: bool| checks.push((name.to_string(), valid));
+    let mut regenerated = known_answer().unwrap();
+    regenerated["kat"] = fixture["kat"].clone();
+    check("pairing_regenerates", regenerated == fixture);
+    let input = |key: &str| unhex(fixture["inputs"][key].as_str().unwrap());
+    let expected = |key: &str| fixture["expected"][key].as_str().unwrap().to_string();
+    let kat = |key: &str| unhex(fixture["kat"][key].as_str().unwrap());
+    let fixed = |bytes: Vec<u8>| -> [u8; 32] { bytes.try_into().unwrap() };
+    let value = fixture["origin"].as_str().unwrap();
+    let secret: [u8; 16] = input("secret").try_into().unwrap();
+    let derived = derive(&secret, value).unwrap();
+    check("pairing_code", encode_code(&secret) == expected("code"));
+    check(
+        "pairing_code_decodes",
+        decode_code(&expected("code")).unwrap() == secret,
+    );
+    check(
+        "pairing_qr",
+        parse_qr_payload(&expected("qr")).is_ok_and(|(o, s)| o == value && s == secret),
+    );
+    check("pairing_slot", derived.slot == expected("slot"));
+    check("pairing_auth", hex(&derived.auth) == expected("auth"));
+    check("pairing_write", hex(&derived.write) == expected("write"));
+    let m1 = unhex(&expected("m1"));
+    check("pairing_kat_ek", m1[..KEM_PUBLIC] == kat("pk")[..]);
+    let first = read_m1(&derived, &m1).unwrap();
+    check(
+        "pairing_commitment",
+        hex(&first.commitment) == expected("commitment"),
+    );
+    let (m2, shared) = build_m2(
+        &derived,
+        &m1,
+        &first,
+        &fixed(input("app_exchange")),
+        Some(&fixed(input("kem_randomness"))),
+    )
+    .unwrap();
+    check("pairing_m2", hex(&m2) == expected("m2"));
+    check(
+        "pairing_kat_ct",
+        m2[32..32 + KEM_CIPHERTEXT] == kat("ct")[..],
+    );
+    check("pairing_kat_ss", shared[32..] == kat("ss")[..]);
+    let keys = session_keys(&derived, &m1, &m2, &shared).unwrap();
+    check("pairing_k_e", hex(&keys.editor) == expected("k_e"));
+    check("pairing_k_a", hex(&keys.app) == expected("k_a"));
+    check("pairing_k_c", hex(&keys.commit) == expected("k_c"));
+    let m3 = unhex(&expected("m3"));
+    let plain = open(&keys.editor, &aad(b"m3", &[&m1, &m2]), &m3).unwrap();
+    check("pairing_m3_padded", m3.len() == MAX_SLOT_MESSAGE);
+    let timing = Timing::default();
+    check(
+        "pairing_default_timing",
+        timing.lifetime == std::time::Duration::from_secs(270)
+            && timing.commit_margin == std::time::Duration::from_secs(20),
+    );
+    check(
+        "pairing_label_inner_spaces",
+        straps_message_client::document::valid_label("Work\u{a0}Laptop 2"),
+    );
+    let oversized = seal(
+        &keys.editor,
+        &[0x51; 12],
+        b"x",
+        &vec![b' '; MAX_SLOT_MESSAGE - 27],
+    )
+    .unwrap();
+    check(
+        "pairing_open_size_limit",
+        oversized.len() == MAX_SLOT_MESSAGE + 1 && open(&keys.editor, b"x", &oversized).is_err(),
+    );
+    check(
+        "pairing_pad_trailing_space",
+        pad_bundle(b"{} ").is_err() && pad_bundle(b"{}").is_ok(),
+    );
+    let plain = unpad_bundle(&plain).unwrap().to_vec();
+    let bundle_value: serde_json::Value = serde_json::from_slice(&plain).unwrap();
+    check(
+        "pairing_bundle",
+        bundle_value == fixture["expected"]["bundle"],
+    );
+    let bundle: Bundle = serde_json::from_slice(&plain).unwrap();
+    let nonce = validate_bundle(&bundle, value, &first.commitment);
+    check("pairing_bundle_valid", nonce.is_ok());
+    let nonce = nonce.unwrap();
+    check(
+        "pairing_sas",
+        format!("{:06}", phone_number(&keys, &nonce, SAS_MODULUS).unwrap()) == expected("sas"),
+    );
+    check(
+        "pairing_asas",
+        format!("{:06}", machine_number(&keys, &nonce, SAS_MODULUS).unwrap()) == expected("asas"),
+    );
+    let imported =
+        serde_json::to_vec(&serde_json::json!({"v":1,"status":"imported","pair":bundle.app.pair}))
+            .unwrap();
+    let m4 = seal(
+        &keys.app,
+        &input("m4_iv").try_into().unwrap(),
+        &aad(b"m4", &[&m1, &m2, &m3]),
+        &imported,
+    )
+    .unwrap();
+    check("pairing_m4", hex(&m4) == expected("m4"));
+    let m5 = open(
+        &keys.commit,
+        &aad(b"m5", &[&m1, &m2, &m3, &m4]),
+        &unhex(&expected("m5")),
+    )
+    .unwrap();
+    check(
+        "pairing_m5",
+        serde_json::from_slice::<Status>(&m5)
+            .is_ok_and(|s| s.status == "committed" && s.pair == bundle.app.pair && s.v == 1),
+    );
+    let routes: Vec<Route> = serde_json::from_value(fixture["inputs"]["routes"].clone()).unwrap();
+    check(
+        "pairing_routes_json",
+        canonical_routes(&routes).unwrap() == expected("routes_json"),
+    );
+    check(
+        "pairing_check",
+        approval_check(&routes).unwrap() == expected("check"),
+    );
+    let negative = &fixture["negative"];
+    for case in negative["m1"].as_array().unwrap() {
+        let derived = derive(&secret, case["origin"].as_str().unwrap()).unwrap();
+        check(
+            case["name"].as_str().unwrap(),
+            read_m1(&derived, &unhex(case["m1"].as_str().unwrap())).is_err(),
+        );
+    }
+    for case in negative["m1_agreement"].as_array().unwrap() {
+        let m1 = unhex(case["m1"].as_str().unwrap());
+        let first = read_m1(&derived, &m1).unwrap();
+        check(
+            case["name"].as_str().unwrap(),
+            build_m2(&derived, &m1, &first, &fixed(input("app_exchange")), None).is_err(),
+        );
+    }
+    let editor = editor_keys(
+        &input("kem_seed").try_into().unwrap(),
+        &fixed(input("editor_exchange")),
+        &fixed(input("nonce")),
+    )
+    .unwrap();
+    check(
+        "pairing_editor_shared",
+        read_m2(&derived, &m1, &m2, &editor).is_ok_and(|s| s == shared),
+    );
+    for case in negative["m2"].as_array().unwrap() {
+        let derived = derive(&secret, case["origin"].as_str().unwrap()).unwrap();
+        check(
+            case["name"].as_str().unwrap(),
+            read_m2(&derived, &m1, &unhex(case["m2"].as_str().unwrap()), &editor).is_err(),
+        );
+    }
+    for case in negative["m3"].as_array().unwrap() {
+        check(
+            case["name"].as_str().unwrap(),
+            open(
+                &keys.editor,
+                &aad(b"m3", &[&m1, &m2]),
+                &unhex(case["m3"].as_str().unwrap()),
+            )
+            .and_then(|plain| {
+                serde_json::from_slice::<Bundle>(unpad_bundle(&plain)?).map_err(Into::into)
+            })
+            .is_err(),
+        );
+    }
+    for case in negative["m4"].as_array().unwrap() {
+        let expected = Status {
+            v: 1,
+            status: "imported".into(),
+            pair: fixture["inputs"]["app"]["pair"].as_str().unwrap().into(),
+        };
+        let accepted = open(
+            &keys.app,
+            &aad(b"m4", &[&m1, &m2, &m3]),
+            &unhex(case["m4"].as_str().unwrap()),
+        )
+        .ok()
+        .and_then(|plain| serde_json::from_slice::<Status>(&plain).ok())
+        .is_some_and(|status| status == expected);
+        check(case["name"].as_str().unwrap(), !accepted);
+    }
+    for case in negative["bundles"].as_array().unwrap() {
+        let rejected = serde_json::from_value::<Bundle>(case["bundle"].clone()).map_or(true, |b| {
+            validate_bundle(&b, value, &first.commitment).is_err()
+        });
+        check(case["name"].as_str().unwrap(), rejected);
+    }
+    for case in negative["codes"].as_array().unwrap() {
+        check(
+            case["name"].as_str().unwrap(),
+            decode_code(case["code"].as_str().unwrap()).is_err(),
+        );
+    }
+    for case in negative["origins"].as_array().unwrap() {
+        check(
+            case["name"].as_str().unwrap(),
+            origin(case["origin"].as_str().unwrap()).is_err(),
+        );
+    }
+    for case in negative["qr"].as_array().unwrap() {
+        check(
+            case["name"].as_str().unwrap(),
+            parse_qr_payload(case["text"].as_str().unwrap()).is_err(),
+        );
+    }
+    for case in fixture["aliases"].as_array().unwrap() {
+        check(
+            case["name"].as_str().unwrap(),
+            decode_code(case["code"].as_str().unwrap()).is_ok_and(|s| s == secret),
+        );
+    }
+    checks
+}
+
+#[test]
+fn pairing_contract() {
+    let mutation = std::env::var("STRAPS_COUNTERFACTUAL").unwrap_or_default();
+    for (name, valid) in pairing_cases() {
+        assert!(if mutation == name { !valid } else { valid }, "{name}");
+    }
+}
+
+#[test]
+fn pairing_counterfactual_assertions() {
+    let names: Vec<String> = pairing_cases().into_iter().map(|(name, _)| name).collect();
+    let mut unique = names.clone();
+    unique.sort();
+    unique.dedup();
+    assert_eq!(unique.len(), names.len(), "duplicate pairing check names");
+    for name in names {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "pairing_contract"])
+            .env("STRAPS_COUNTERFACTUAL", &name)
+            .output()
+            .unwrap();
+        assert!(
+            !output.status.success(),
+            "counterfactual did not fail: {name}"
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains(&format!("{name}\n")),
+            "wrong failure: {name}"
         );
     }
 }

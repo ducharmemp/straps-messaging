@@ -2,8 +2,7 @@
 mod cli_tests;
 
 use fs2::FileExt;
-use openssl::{rand::rand_bytes, sha::sha256};
-use reqwest::{Url, blocking::Client, redirect::Policy};
+use reqwest::blocking::Client;
 use serde::{Deserialize, Serialize};
 use std::{
     env,
@@ -14,32 +13,21 @@ use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
-use straps_message_client::{Context, MAX_TEXT, MAX_WIRE, Payload, decode, encode, key_from_hex};
-
-type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+use straps_message_client::{
+    MAX_TEXT, MAX_WIRE, Payload, decode,
+    document::{
+        Fallible as Result, Pairing, approval_check, http_client, origin, provision_pair, random,
+        valid_hex, valid_label,
+    },
+    encode, key_from_hex,
+    pairing::{
+        EditorRun, EditorSecrets, HttpSlots, SAS_MODULUS, SlotTransport, Timing, editor_session,
+    },
+};
 const LIMIT: u64 = 1 << 20;
 const RECORD_LIMIT: usize = 4096;
 const INBOX_PAGE_SIZE: usize = 16;
 const STATE_LIMIT: u64 = 128 * 1024 * 1024;
-
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Channel {
-    route: String,
-    token: String,
-    key: String,
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Pairing {
-    v: u64,
-    role: String,
-    origin: String,
-    pair: String,
-    send: Channel,
-    receive: Channel,
-}
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -66,84 +54,6 @@ struct State {
     reservations: u64,
     pending: Vec<Pending>,
     inbox: Vec<Message>,
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-fn random(n: usize) -> Result<String> {
-    let mut bytes = vec![0; n];
-    rand_bytes(&mut bytes)?;
-    Ok(hex(&bytes))
-}
-
-fn valid_hex(value: &str, n: usize) -> bool {
-    value.len() == n
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-}
-
-fn origin(value: &str) -> Result<()> {
-    let url = Url::parse(value)?;
-    if url.scheme() != "https"
-        || url.host_str().is_none()
-        || url.origin().ascii_serialization() != value
-    {
-        return Err(
-            "origin must be a canonical HTTPS origin without path, credentials, query or fragment"
-                .into(),
-        );
-    }
-    Ok(())
-}
-
-impl Pairing {
-    fn validate(&self) -> Result<()> {
-        origin(&self.origin)?;
-        if self.v != 1
-            || !matches!(self.role.as_str(), "editor" | "app")
-            || !valid_hex(&self.pair, 32)
-        {
-            return Err("invalid pairing version, role or pair".into());
-        }
-        for channel in [&self.send, &self.receive] {
-            if !valid_hex(&channel.route, 32)
-                || !valid_hex(&channel.token, 64)
-                || !valid_hex(&channel.key, 64)
-            {
-                return Err("invalid pairing channel".into());
-            }
-        }
-        if self.send.route == self.receive.route
-            || self.send.token == self.receive.token
-            || self.send.key == self.receive.key
-        {
-            return Err("pairing channels must be independent".into());
-        }
-        Ok(())
-    }
-
-    fn context(&self, id: &str, sending: bool) -> Context {
-        let editor_sends = (self.role == "editor") == sending;
-        Context {
-            pair: self.pair.clone(),
-            route: if sending {
-                &self.send.route
-            } else {
-                &self.receive.route
-            }
-            .clone(),
-            mid: id.into(),
-            direction: if editor_sends {
-                "editor-to-app"
-            } else {
-                "app-to-editor"
-            }
-            .into(),
-        }
-    }
 }
 
 struct Store {
@@ -244,6 +154,15 @@ impl Store {
         Ok(())
     }
 
+    fn remove_state(&self) -> Result<()> {
+        fs::remove_file(self.dir.join("state.json"))?;
+        self.sync_dir()
+    }
+
+    fn initialized(&self) -> bool {
+        self.dir.join("state.json").symlink_metadata().is_ok()
+    }
+
     fn init(&self, pairing: Pairing) -> Result<()> {
         pairing.validate()?;
         if self.dir.join("state.json").symlink_metadata().is_ok() {
@@ -277,18 +196,8 @@ struct Http {
 
 impl Http {
     fn new(pairing: &Pairing) -> Result<Self> {
-        let mut builder = Client::builder()
-            .redirect(Policy::none())
-            .https_only(true)
-            .timeout(Duration::from_secs(15));
-        if let Some(path) = env::var_os("SSL_CERT_FILE") {
-            let pem = fs::read(path)?;
-            for cert in reqwest::Certificate::from_pem_bundle(&pem)? {
-                builder = builder.add_root_certificate(cert);
-            }
-        }
         Ok(Self {
-            client: builder.build()?,
+            client: http_client(Duration::from_secs(15))?,
             pairing: pairing.clone(),
         })
     }
@@ -476,48 +385,44 @@ fn provision(value: &str, listen: &str) -> Result<serde_json::Value> {
     if !address.ip().is_loopback() {
         return Err("relay listen must be loopback".into());
     }
-    let pair = random(16)?;
-    let forward = Channel {
-        route: random(16)?,
-        token: random(32)?,
-        key: random(32)?,
-    };
-    let backward = Channel {
-        route: random(16)?,
-        token: random(32)?,
-        key: random(32)?,
-    };
-    let receive_forward = random(32)?;
-    let receive_backward = random(32)?;
-    let editor = Pairing {
-        v: 1,
-        role: "editor".into(),
-        origin: value.into(),
-        pair: pair.clone(),
-        send: forward.clone(),
-        receive: Channel {
-            token: receive_backward.clone(),
-            ..backward.clone()
-        },
-    };
-    let app = Pairing {
-        v: 1,
-        role: "app".into(),
-        origin: value.into(),
-        pair: pair.clone(),
-        send: backward.clone(),
-        receive: Channel {
-            token: receive_forward.clone(),
-            ..forward.clone()
-        },
-    };
-    let digest = |token: &str| -> Result<String> { Ok(hex(&sha256(&key_from_hex(token)?))) };
-    Ok(
-        serde_json::json!({"editor":editor,"app":app,"relay":{"listen":listen,"routes":[
-            {"id":forward.route,"pair":pair,"direction":"editor-to-app","send_sha256":digest(&forward.token)?,"receive_sha256":digest(&receive_forward)?},
-            {"id":backward.route,"pair":pair,"direction":"app-to-editor","send_sha256":digest(&backward.token)?,"receive_sha256":digest(&receive_backward)?}
-        ]}}),
-    )
+    let provisioned = provision_pair(value)?;
+    Ok(serde_json::json!({
+        "editor": provisioned.editor,
+        "app": provisioned.app,
+        "relay": {"listen": listen, "routes": provisioned.routes},
+        "check": approval_check(&provisioned.routes)?,
+    }))
+}
+
+struct Terminal<'a> {
+    output: &'a mut dyn Write,
+    input: &'a mut dyn std::io::BufRead,
+}
+
+fn pair(
+    store: &Store,
+    value: &str,
+    label: &str,
+    slots: &mut dyn SlotTransport,
+    secrets: EditorSecrets,
+    timing: Timing,
+    terminal: Terminal,
+) -> Result<serde_json::Value> {
+    let provisioned = provision_pair(value)?;
+    let editor = editor_session(EditorRun {
+        transport: slots,
+        origin: value,
+        label,
+        provisioned,
+        secrets,
+        timing,
+        modulus: SAS_MODULUS,
+        output: terminal.output,
+        input: terminal.input,
+        commit: &mut |pairing| store.init(pairing.clone()),
+        rollback: &mut || store.remove_state(),
+    })?;
+    Ok(serde_json::json!({"status":"initialized","pair":editor.pair,"label":label}))
 }
 
 fn input() -> Result<Vec<u8>> {
@@ -535,9 +440,10 @@ impl Message {
     fn validate(&self, pairing: &Pairing) -> Result<()> {
         if self.text.len() > MAX_TEXT
             || !valid_hex(&self.id, 32)
-            || self.from.as_deref().is_some_and(|s| {
-                pairing.role != "app" || !straps_message_client::valid_from(s)
-            })
+            || self
+                .from
+                .as_deref()
+                .is_some_and(|s| pairing.role != "app" || !straps_message_client::valid_from(s))
             || self
                 .reply_to
                 .as_deref()
@@ -581,13 +487,39 @@ fn inbox_offset(value: &str) -> Result<usize> {
         .parse()
         .map_err(|_| "inbox offset out of range".into())
 }
-fn run() -> Result<serde_json::Value> {
-    let args: Vec<_> = env::args().skip(1).collect();
+fn run(args: &[String]) -> Result<serde_json::Value> {
     if args.len() < 3 || args[0] != "--state" {
-        return Err("usage: straps-message-client --state DIR init|send|send-tracked|retry|receive|inbox [OFFSET]|reply ID|provision ORIGIN LISTEN".into());
+        return Err("usage: straps-message-client --state DIR init|send|send-tracked|retry|receive|inbox [OFFSET]|reply ID|provision ORIGIN LISTEN|pair ORIGIN LABEL".into());
     }
     if args[2] == "provision" && args.len() == 5 {
         return provision(&args[3], &args[4]);
+    }
+    if args[2] == "pair" && args.len() == 5 {
+        origin(&args[3])?;
+        if !valid_label(&args[4]) {
+            return Err(
+                "label must be 1-64 UTF-8 bytes without control, format, line separator or paragraph separator characters, and without leading, trailing or repeated spaces".into(),
+            );
+        }
+        let store = Store::open(Path::new(&args[1]))?;
+        if store.initialized() {
+            return Err("state already initialized; refusing overwrite. To pair again, delete the state directory first".into());
+        }
+        let mut slots = HttpSlots::new(&args[3])?;
+        let stdin = std::io::stdin();
+        let terminal = Terminal {
+            output: &mut std::io::stderr(),
+            input: &mut stdin.lock(),
+        };
+        return pair(
+            &store,
+            &args[3],
+            &args[4],
+            &mut slots,
+            EditorSecrets::random()?,
+            Timing::default(),
+            terminal,
+        );
     }
     let cmd = args[2].as_str();
     let offset = match (cmd, &args[3..]) {
@@ -638,7 +570,8 @@ fn run() -> Result<serde_json::Value> {
 }
 
 fn main() {
-    match run() {
+    let args: Vec<_> = env::args().skip(1).collect();
+    match run(&args) {
         Ok(value) => println!("{value}"),
         Err(error) => {
             eprintln!("straps-message-client: {error}");

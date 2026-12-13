@@ -48,6 +48,9 @@
         assert machine.succeed(f"{curl} http://127.0.0.1:8080{path}") == "404"
     for path in ("pair/start", "pair/finish", "approve/start", "approve/finish"):
         assert machine.succeed(f"{curl} -X POST http://127.0.0.1:8080/admin/{path}") == "404"
+    slot = "http://127.0.0.1:8080/v1/pairing/00000000000000000000000000000051/1"
+    assert machine.succeed(f"{curl} {slot}") == "404"
+    assert machine.succeed(f"{curl} -X PUT -H 'Content-Type: application/octet-stream' --data-binary 0123456789abcdef0123456789abcdefm1 {slot}") == "404"
     machine.fail("systemctl start straps-relay-init.service")
     assert machine.succeed(f"{curl} {send} -H 'Content-Type: application/octet-stream' --data-binary opaque-fixture {url}/{message}") == "201"
 

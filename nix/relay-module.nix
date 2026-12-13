@@ -47,6 +47,12 @@ in
       example = "https://relay.example.org";
       description = "Enable phone approval at this fixed HTTPS origin behind the operator's proxy.";
     };
+    pairing.enable = lib.mkOption {
+      type = lib.types.bool;
+      default = cfg.adminOrigin != null;
+      defaultText = lib.literalExpression "config.services.straps-relay.adminOrigin != null";
+      description = "Serve the short-lived pairing slots under /v1/pairing/ that `straps-message-client pair` and the Straps app use to exchange a new pair. The slots need no authentication: any client that reaches the relay can create up to 16 of them. Defaults to true whenever adminOrigin is set.";
+    };
     configFile = lib.mkOption {
       type = lib.types.str;
       default = "/etc/straps-relay/relay.json";
@@ -60,6 +66,9 @@ in
         && !(lib.hasPrefix "${builtins.storeDir}/" cfg.configFile)
         && !(lib.any (part: part == "." || part == "..") (lib.splitString "/" cfg.configFile));
       message = "services.straps-relay.configFile must be an absolute path outside the Nix store with only letters, digits, dots, underscores, hyphens, and slashes, and no dot or dot-dot components.";
+    } {
+      assertion = !cfg.pairing.enable || cfg.adminOrigin != null;
+      message = "services.straps-relay.pairing.enable requires services.straps-relay.adminOrigin, because code-paired routes are approved on the admin page.";
     } ];
 
     environment.systemPackages = lib.optional (cfg.adminOrigin != null) relayPackages.${system}.default;
@@ -92,6 +101,8 @@ in
       description = "Straps messaging relay";
       environment = lib.optionalAttrs (cfg.adminOrigin != null) {
         STRAPS_RELAY_ADMIN_ORIGIN = cfg.adminOrigin;
+      } // lib.optionalAttrs cfg.pairing.enable {
+        STRAPS_RELAY_PAIRING = "1";
       };
       wantedBy = [ "multi-user.target" ];
       serviceConfig = {

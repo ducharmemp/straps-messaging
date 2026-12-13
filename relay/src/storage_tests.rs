@@ -15,7 +15,7 @@ impl Drop for Backend {
     }
 }
 
-fn check(name: &str, condition: bool) {
+pub(crate) fn check(name: &str, condition: bool) {
     if std::env::var_os("STRAPS_RELAY_LIST_CHECKS").is_some() {
         eprintln!("relay-check {name}");
     }

@@ -6,8 +6,10 @@
     services.straps-relay = {
       enable = true;
       adminOrigin = "https://relay.test";
+      pairing.enable = false;
     };
     networking.hosts."127.0.0.1" = [ "relay.test" ];
+    networking.useDHCP = false;
     services.nginx = {
       enable = true;
       appendHttpConfig = "access_log off;";
@@ -36,7 +38,7 @@
         chmod 0644 ca.crt server.crt
       '';
     };
-    environment.systemPackages = [ pkgs.chromium pkgs.nssTools (pkgs.python3.withPackages (p: [ p.playwright ])) ];
+    environment.systemPackages = [ pkgs.curl pkgs.chromium pkgs.nssTools (pkgs.python3.withPackages (p: [ p.playwright ])) ];
     virtualisation.memorySize = 2560;
     virtualisation.cores = 2;
   };
@@ -46,11 +48,14 @@
     machine.succeed("runuser -u nginx -- test -r /var/lib/test-tls/server.key")
     machine.fail("runuser -u nobody -- test -r /var/lib/test-tls/server.key")
     machine.fail("runuser -u nginx -- test -r /var/lib/test-tls/ca.key")
-    script = "NODE_EXTRA_CA_CERTS=/var/lib/test-tls/ca.crt python3 ${../tests/browser/admin.py}"
+    script = "STRAPS_PAIRING_FIXTURE=${../rust/tests/fixtures/pairing-known-answer.json} NODE_EXTRA_CA_CERTS=/var/lib/test-tls/ca.crt python3 ${../tests/browser/admin.py}"
     machine.succeed(f"{script} configure")
     machine.succeed("systemctl start straps-relay-init.service; systemctl restart straps-relay.service")
     machine.wait_for_open_port(8080)
     machine.succeed(f"{script} browser")
+    probe = "curl -s -o /dev/null -w '%{http_code}' -X PUT"
+    assert machine.succeed(f"{probe} http://127.0.0.1:8080/v1/pairing/00000000000000000000000000000000/1").strip() == "404"
+    assert machine.succeed(f"{probe} --cacert /var/lib/test-tls/ca.crt https://relay.test/v1/pairing/00000000000000000000000000000000/1").strip() == "404"
     machine.reboot()
     machine.wait_for_unit("nginx.service")
     machine.wait_for_open_port(8080)

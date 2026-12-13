@@ -2,6 +2,7 @@ mod admin;
 mod config;
 mod control;
 mod live;
+mod pairing;
 #[cfg(test)]
 mod storage_tests;
 mod store;
@@ -13,7 +14,7 @@ use axum::{
     http::{HeaderMap, HeaderValue, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{get, post, put as put_route},
 };
 use config::{Config, is_hex};
 use hyper::server::conn::http1;
@@ -25,7 +26,7 @@ use std::{
     env,
     path::Path as FilePath,
     sync::Arc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use store::{Operation, Outcome, Store};
 use tokio::{
@@ -36,15 +37,19 @@ use tokio::{
 
 const MAX_ENVELOPE: usize = 65_536;
 const MAX_REQUESTS: usize = 32;
+const MAX_PAIRING_REQUESTS: usize = 8;
 const MAX_CONNECTIONS: usize = 128;
 const MESSAGE_ID: &str = "message-id";
 const ACK_TOKEN: &str = "ack-token";
+const SLOT_EXPIRES_IN: &str = "slot-expires-in";
 
 #[derive(Clone)]
 struct App {
     live: live::Live,
     store: Store,
     requests: Arc<Semaphore>,
+    pairing_requests: Arc<Semaphore>,
+    pairing: Option<pairing::Slots>,
 }
 
 #[tokio::main]
@@ -71,6 +76,13 @@ async fn run() -> Result<(), String> {
         Some("init") => true,
         Some("serve") => false,
         _ => return Err("usage: straps-relay <init|serve> CONFIG.json".into()),
+    };
+    let pairing = match env::var("STRAPS_RELAY_PAIRING").as_deref() {
+        Ok("1") => Some(pairing::Slots::default()),
+        Ok(_) | Err(env::VarError::NotUnicode(_)) => {
+            return Err("STRAPS_RELAY_PAIRING must be 1 or unset".into());
+        }
+        Err(env::VarError::NotPresent) => None,
     };
     let config = Config::load(FilePath::new(path))?;
     let listener = if init {
@@ -104,19 +116,30 @@ async fn run() -> Result<(), String> {
         live,
         store,
         requests: Arc::new(Semaphore::new(MAX_REQUESTS)),
+        pairing_requests: Arc::new(Semaphore::new(MAX_PAIRING_REQUESTS)),
+        pairing,
     };
     tokio::spawn(prune(app.clone()));
     let router = Router::new()
         .route("/v1/mailboxes/{route}", get(peek).delete(ack))
-        .route("/v1/mailboxes/{route}/{id}", post(put))
-        .with_state(app);
+        .route("/v1/mailboxes/{route}/{id}", post(put));
+    let router = if app.pairing.is_some() {
+        router.route(
+            "/v1/pairing/{slot}/{index}",
+            put_route(slot_put).get(slot_get),
+        )
+    } else {
+        router
+    };
+    let router = router.with_state(app);
     let router = if let Some(admin) = admin {
         control::listen(admin.clone())?;
         router.merge(admin.router())
             .route("/admin", get(|| async { axum::response::Redirect::temporary("/admin/") }))
             .route("/admin/", get(|| async {
                 ([(header::CONTENT_SECURITY_POLICY, "default-src 'none'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"),
-                  (header::REFERRER_POLICY, "no-referrer"), (header::X_CONTENT_TYPE_OPTIONS, "nosniff")],
+                  (header::REFERRER_POLICY, "no-referrer"), (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+                  (header::HeaderName::from_static("cross-origin-opener-policy"), "same-origin")],
                  axum::response::Html(include_str!("admin.html")))
             }))
             .route("/admin/admin.js", get(|| async {
@@ -158,6 +181,10 @@ async fn no_store(request: Request, next: Next) -> Response {
     response
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response.headers_mut().insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
     response
 }
 
@@ -204,6 +231,95 @@ async fn prune(app: App) {
         for route in app.live.snapshot().routes.keys() {
             let _ = apply(&app, route, Operation::Prune).await;
         }
+        if let Some(slots) = &app.pairing {
+            slots.prune(Instant::now());
+        }
+    }
+}
+
+fn slot_index(index: &str) -> Option<u8> {
+    match index.as_bytes() {
+        [digit @ b'1'..=b'5'] => Some(digit - b'0'),
+        _ => None,
+    }
+}
+
+fn expires(seconds: u64) -> [(&'static str, String); 1] {
+    [(SLOT_EXPIRES_IN, seconds.to_string())]
+}
+
+async fn slot_put(
+    State(app): State<App>,
+    Path((slot, index)): Path<(String, String)>,
+    request: Request,
+) -> Result<Response, StatusCode> {
+    let slots = app.pairing.as_ref().ok_or(StatusCode::NOT_FOUND)?;
+    let index = slot_index(&index).ok_or(StatusCode::NOT_FOUND)?;
+    if !pairing::valid_slot(&slot) {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    if request
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .is_none_or(|value| value != "application/octet-stream")
+    {
+        return Err(StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    }
+    let _permit = app
+        .pairing_requests
+        .try_acquire()
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let body = time::timeout(
+        Duration::from_secs(5),
+        to_bytes(request.into_body(), pairing::PREFIX + pairing::MAX_MESSAGE),
+    )
+    .await
+    .map_err(|_| StatusCode::REQUEST_TIMEOUT)?
+    .map_err(|error| {
+        if std::error::Error::source(&error)
+            .is_some_and(|source| source.is::<http_body_util::LengthLimitError>())
+        {
+            StatusCode::PAYLOAD_TOO_LARGE
+        } else {
+            StatusCode::BAD_REQUEST
+        }
+    })?;
+    match slots.write(&slot, index, &body, Instant::now()) {
+        pairing::Write::Created(left) => Ok((StatusCode::CREATED, expires(left)).into_response()),
+        pairing::Write::Duplicate(left) => {
+            Ok((StatusCode::NO_CONTENT, expires(left)).into_response())
+        }
+        pairing::Write::Conflict => Err(StatusCode::CONFLICT),
+        pairing::Write::Forbidden => Err(StatusCode::FORBIDDEN),
+        pairing::Write::Missing => Err(StatusCode::NOT_FOUND),
+        pairing::Write::TooLarge => Err(StatusCode::PAYLOAD_TOO_LARGE),
+        pairing::Write::Full => Err(StatusCode::TOO_MANY_REQUESTS),
+        pairing::Write::Invalid => Err(StatusCode::BAD_REQUEST),
+    }
+}
+
+async fn slot_get(
+    State(app): State<App>,
+    Path((slot, index)): Path<(String, String)>,
+) -> Result<Response, StatusCode> {
+    let slots = app.pairing.as_ref().ok_or(StatusCode::NOT_FOUND)?;
+    let index = slot_index(&index).ok_or(StatusCode::NOT_FOUND)?;
+    let _permit = app
+        .pairing_requests
+        .try_acquire()
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    match slots.read(&slot, index, Instant::now()) {
+        pairing::Read::Message(body, left) => Ok((
+            [(
+                header::CONTENT_TYPE.as_str(),
+                "application/octet-stream".to_owned(),
+            )],
+            expires(left),
+            body,
+        )
+            .into_response()),
+        pairing::Read::Empty(left) => Ok((StatusCode::NO_CONTENT, expires(left)).into_response()),
+        pairing::Read::Missing => Err(StatusCode::NOT_FOUND),
     }
 }
 

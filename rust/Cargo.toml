@@ -12,3 +12,6 @@ openssl = "=0.10.82"
 fs2 = "=0.4.3"
 libc = "=0.2.177"
 reqwest = { version = "=0.12.24", default-features = false, features = ["blocking", "native-tls"] }
+openssl-sys = "=0.9.118"
+foreign-types = "=0.3.2"
+qrcode = { version = "=0.15.0", default-features = false }

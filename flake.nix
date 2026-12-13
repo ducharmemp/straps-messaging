@@ -10,6 +10,7 @@
     {
       packages = forAllSystems (system: {
         default = import ./relay/package.nix { pkgs = nixpkgs.legacyPackages.${system}; };
+        straps-message-client = import ./rust/package.nix { pkgs = nixpkgs.legacyPackages.${system}; };
       });
       nixosModules.default = import ./nix/relay-module.nix {
         relayPackages = self.packages;
@@ -22,6 +23,11 @@
         });
         relay-nixos = nixpkgs.legacyPackages.${system}.testers.runNixOSTest (import ./nix/relay-test.nix {
           relayModule = self.nixosModules.default;
+        });
+        relay-pairing = nixpkgs.legacyPackages.${system}.testers.runNixOSTest (import ./nix/relay-pairing-test.nix {
+          relayModule = self.nixosModules.default;
+          clientPackage = self.packages.${system}.straps-message-client;
+          interopPackage = import ./rust/package.nix { pkgs = nixpkgs.legacyPackages.${system}; interop = true; };
         });
       });
     };

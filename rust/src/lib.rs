@@ -3,6 +3,10 @@ use josekit::jwe::{self, Dir, JweHeader};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::fmt;
 
+pub mod document;
+pub mod pairing;
+pub mod test_support;
+
 pub const MAX_WIRE: usize = 65_536;
 pub const MAX_HEADER: usize = 1_024;
 pub const MAX_PAYLOAD: usize = 49_152;

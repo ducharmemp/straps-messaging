@@ -270,6 +270,23 @@ impl Relay {
     fn ack(&self, route: Route, ack: &str) -> Response {
         send(self.delete(route.id, ack).bearer_auth(token(route.receive)))
     }
+
+    fn slot_url(&self, slot: &str, index: &str) -> String {
+        format!("http://{}/v1/pairing/{slot}/{index}", self.address)
+    }
+
+    fn slot_put(&self, slot: &str, index: &str, body: Vec<u8>) -> Response {
+        send(
+            self.client
+                .put(self.slot_url(slot, index))
+                .header(CONTENT_TYPE, "application/octet-stream")
+                .body(body),
+        )
+    }
+
+    fn slot_get(&self, slot: &str, index: &str) -> Response {
+        send(self.client.get(self.slot_url(slot, index)))
+    }
 }
 
 fn send(request: RequestBuilder) -> Response {
@@ -343,6 +360,7 @@ struct Fixture {
     config: PathBuf,
     relay: Relay,
     db_address: SocketAddr,
+    env: Vec<(&'static str, &'static str)>,
 }
 
 impl Fixture {
@@ -363,13 +381,19 @@ impl Fixture {
             config,
             relay,
             db_address,
+            env: Vec::new(),
         };
         fixture.write_config(&fixture.config, &ROUTES);
         fixture
     }
 
     fn running() -> Self {
+        Self::running_with(&[])
+    }
+
+    fn running_with(env: &[(&'static str, &'static str)]) -> Self {
         let mut fixture = Self::new();
+        fixture.env = env.to_vec();
         let mut init = fixture.command("init", &fixture.config);
         let status = init.wait_exit();
         assert!(
@@ -395,6 +419,7 @@ impl Fixture {
             "STRAPS_RELAY_KVROCKS_URL",
             format!("redis://{}/", self.db_address),
         );
+        command.envs(self.env.iter().copied());
         Process::spawn(command, self.root.path().join(format!("relay-{mode}.log")))
     }
 
@@ -713,4 +738,177 @@ fn refuses_missing_or_incomplete_config_and_uninitialized_backend_without_writes
     );
     status(fixture.relay.ack(route, &ack), 204);
     status(fixture.relay.receive(route), 204);
+}
+
+fn expires_in(response: &Response) -> Option<u64> {
+    response
+        .headers()
+        .get("slot-expires-in")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse().ok())
+}
+
+#[test]
+fn slow_pairing_uploads_leave_mailbox_permits() {
+    use std::io::Write as _;
+    let fixture = Fixture::running_with(&[("STRAPS_RELAY_PAIRING", "1")]);
+    let relay = &fixture.relay;
+    let mut held = Vec::new();
+    let mut hold = |n: u8| {
+        let mut stream = std::net::TcpStream::connect(relay.address).unwrap();
+        write!(
+            stream,
+            "PUT /v1/pairing/{n:032x}/1 HTTP/1.1\r\nHost: x\r\nContent-Type: application/octet-stream\r\nContent-Length: 100\r\n\r\n"
+        )
+        .unwrap();
+        held.push(stream);
+    };
+    for n in 0..7u8 {
+        hold(n);
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    status(relay.slot_get(&format!("{:032x}", 99), "1"), 404);
+    hold(7);
+    std::thread::sleep(Duration::from_millis(500));
+    status(relay.receive(ROUTES[0]), 204);
+    status(relay.slot_get(&format!("{:032x}", 99), "1"), 503);
+    drop(held);
+}
+
+#[test]
+fn pairing_slots_store_messages_once_for_prefix_holders() {
+    let fixture = Fixture::running_with(&[("STRAPS_RELAY_PAIRING", "1")]);
+    let relay = &fixture.relay;
+    let write = [7u8; 32];
+    let digest = Sha256::digest(write).to_vec();
+    let slot = id(0x51);
+    let first = [digest.clone(), b"m1".to_vec()].concat();
+    let created = status(relay.slot_put(&slot, "1", first.clone()), 201);
+    check!(expires_in(&created).is_some_and(|seconds| (260..=270).contains(&seconds)));
+    status(relay.slot_put(&slot, "1", first), 409);
+    let read = status(relay.slot_get(&slot, "1"), 200);
+    check!(expires_in(&read).is_some_and(|seconds| (260..=270).contains(&seconds)));
+    check_eq!(
+        read.headers()
+            .get(CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok()),
+        Some("application/octet-stream")
+    );
+    check_eq!(
+        read.headers()
+            .get("x-content-type-options")
+            .and_then(|value| value.to_str().ok()),
+        Some("nosniff")
+    );
+    check_eq!(read.bytes().unwrap().to_vec(), b"m1".to_vec());
+    let empty = status(relay.slot_get(&slot, "2"), 204);
+    check!(expires_in(&empty).is_some_and(|seconds| (260..=270).contains(&seconds)));
+    let second = [write.to_vec(), b"m2".to_vec()].concat();
+    let stored = status(relay.slot_put(&slot, "2", second.clone()), 201);
+    check!(expires_in(&stored).is_some_and(|seconds| (260..=270).contains(&seconds)));
+    let repeated = status(relay.slot_put(&slot, "2", second), 204);
+    check!(expires_in(&repeated).is_some_and(|seconds| (260..=270).contains(&seconds)));
+    status(relay.slot_put(&id(0x53), "1", vec![7; 31]), 400);
+    status(relay.slot_put(&id(0x54), "1", vec![7; 32]), 400);
+    status(
+        relay.slot_put(&slot, "2", [write.to_vec(), b"other".to_vec()].concat()),
+        409,
+    );
+    status(
+        relay.slot_put(&slot, "3", [[8u8; 32].to_vec(), b"m3".to_vec()].concat()),
+        403,
+    );
+    status(
+        relay.slot_put(&slot, "3", [digest.clone(), b"m3".to_vec()].concat()),
+        403,
+    );
+    status(relay.slot_put(&slot, "3", write[..16].to_vec()), 403);
+    status(relay.slot_get(&slot, "3"), 204);
+    status(
+        relay.slot_put(&slot, "4", [write.to_vec(), vec![1; 4097]].concat()),
+        413,
+    );
+    status(
+        relay.slot_put(&slot, "4", [write.to_vec(), vec![1; 4096]].concat()),
+        201,
+    );
+    status(
+        relay.slot_put(&id(0x52), "2", [write.to_vec(), b"m2".to_vec()].concat()),
+        404,
+    );
+    status(relay.slot_get(&id(0x52), "1"), 404);
+    status(relay.slot_get(&slot, "6"), 404);
+    status(relay.slot_get(&slot, "0"), 404);
+    status(relay.slot_get("NOTHEX", "1"), 404);
+    check_eq!(
+        send(
+            relay
+                .client
+                .put(relay.slot_url(&id(0x53), "1"))
+                .body(b"x".to_vec())
+        )
+        .status()
+        .as_u16(),
+        415
+    );
+    for number in 1..16 {
+        status(
+            relay.slot_put(
+                &id(0x60 + number),
+                "1",
+                [digest.clone(), b"m".to_vec()].concat(),
+            ),
+            201,
+        );
+    }
+    status(
+        relay.slot_put(&id(0x80), "1", [digest, b"m".to_vec()].concat()),
+        429,
+    );
+}
+
+#[test]
+fn stalled_pairing_upload_times_out() {
+    use std::io::{Read as _, Write as _};
+    let fixture = Fixture::running_with(&[("STRAPS_RELAY_PAIRING", "1")]);
+    let mut stream = std::net::TcpStream::connect(fixture.relay.address).unwrap();
+    write!(
+        stream,
+        "PUT /v1/pairing/{:032x}/1 HTTP/1.1\r\nHost: x\r\nContent-Type: application/octet-stream\r\nContent-Length: 100\r\n\r\n",
+        7
+    )
+    .unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let mut head = [0u8; 12];
+    stream.read_exact(&mut head).unwrap();
+    check_eq!(&head[9..12], b"408");
+}
+
+#[test]
+fn invalid_pairing_setting_refused_before_backend() {
+    let mut fixture = Fixture::new();
+    fixture.env = vec![("STRAPS_RELAY_PAIRING", "true")];
+    let mut serve = fixture.command("serve", &fixture.config);
+    let failed = serve.wait_exit();
+    verify(
+        !failed.success(),
+        "exit",
+        format_args!("serve with STRAPS_RELAY_PAIRING=true: {failed}"),
+    );
+    check!(
+        serve
+            .output()
+            .contains("STRAPS_RELAY_PAIRING must be 1 or unset")
+    );
+    check!(fixture.redis_keys().is_empty());
+}
+
+#[test]
+fn pairing_routes_are_absent_when_disabled() {
+    let fixture = Fixture::running();
+    let relay = &fixture.relay;
+    status(relay.slot_put(&id(0x51), "1", vec![0; 40]), 404);
+    status(relay.slot_get(&id(0x51), "1"), 404);
 }

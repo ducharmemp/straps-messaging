@@ -1,3 +1,4 @@
+import base64
 import hashlib
 import json
 import os
@@ -17,6 +18,8 @@ ORIGIN = "https://relay.test"
 CA = "/var/lib/test-tls/ca.crt"
 CREDENTIAL = Path("/root/test-approver.json")
 DIRECTIONS = ["editor-to-app", "app-to-editor"]
+CROCKFORD = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+HIDDEN = "hidden until the check value matches"
 
 
 def token(n):
@@ -70,13 +73,105 @@ def configure():
         subprocess.run(["certutil", "-A", "-d", "sql:" + str(db), "-n", "VM test CA", "-t", "C,,", "-i", CA], check=True)
 
 
-def review(page, n):
+def check_value(records):
+    text = json.dumps(records, separators=(",", ":"))
+    value = int.from_bytes(hashlib.sha256(b"straps-pair-v1 routes" + text.encode()).digest()[:8], "big") >> 4
+    out = "".join(CROCKFORD[value >> (55 - 5 * i) & 31] for i in range(12))
+    return f"{out[:4]}-{out[4:8]}-{out[8:]}"
+
+
+def shown(page):
+    return [dict(zip(group.locator("dt").all_text_contents(), group.locator("dd").all_text_contents(), strict=True))
+            for group in page.locator("#records dl").all()]
+
+
+def confirm(page, records, typed=None):
+    expect(page.locator("#approve")).to_be_visible()
+    expect(page.locator("#approve")).to_be_disabled()
+    assert [record["pair"] for record in shown(page)] == [HIDDEN, HIDDEN]
+    page.locator("#check").fill(typed or check_value(records).lower().replace("-", " ").replace("0", "o").replace("1", "l"))
+    expect(page.locator("#approve")).to_be_enabled()
+    assert shown(page) == records
+
+
+def review(page, n, typed=None):
     records = routes(n)
     page.locator("#routes").fill(json.dumps(records[::-1]))
     page.locator("#review").click()
-    expect(page.locator("#approve")).to_be_visible()
-    for group, record in zip(page.locator("#records dl").all(), records, strict=True):
-        assert dict(zip(group.locator("dt").all_text_contents(), group.locator("dd").all_text_contents(), strict=True)) == record
+    confirm(page, records, typed)
+
+
+def encode(records):
+    return base64.urlsafe_b64encode(json.dumps(records, separators=(",", ":")).encode()).decode().rstrip("=")
+
+
+def link(records):
+    return f"#routes={encode(records)}"
+
+
+def rejected_links(page):
+    good = base64.urlsafe_b64encode(json.dumps(routes(56), separators=(",", ":")).encode() + b" ").decode().rstrip("=")
+    alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+    assert len(good) % 4 in (2, 3)
+    flipped = good[:-1] + alphabet[alphabet.index(good[-1]) ^ 1]
+    assert base64.urlsafe_b64decode(flipped + "=" * (-len(flipped) % 4)) == base64.urlsafe_b64decode(good + "=" * (-len(good) % 4))
+    for fragment in (f"#routes={good}&extra=1", f"#routes={good}&routes={good}", "#routes=!!", f"#routes={good}&label=laptop",
+                     f"#label=laptop&routes={good}", f"#Routes={good}", f"#routes={flipped}", f"#&routes={good}", f"#routes={good}&",
+                     f"#routes=%{ord(good[0]):02X}{good[1:]}"):
+        page.goto("about:blank")
+        page.goto(ORIGIN + "/admin/" + fragment)
+        expect(page.locator("#status")).to_have_text("The approval link is malformed. Select Approve on relay in the Straps app again.")
+        expect(page.locator("#confirmation")).to_be_hidden()
+        assert page.locator("#routes").input_value() == ""
+        assert "#" not in page.evaluate("location.href"), fragment
+    page.goto("about:blank")
+    page.goto(ORIGIN + "/admin/" + f"#routes={good}")
+    expect(page.locator("#confirmation")).to_be_visible()
+
+
+def approval_link(page, status):
+    records = routes(40)
+    page.goto("about:blank")
+    response = page.goto(ORIGIN + "/admin/" + link(records))
+    assert response.headers["cross-origin-opener-policy"] == "same-origin"
+    assert "#" not in page.evaluate("location.href")
+    expect(page.locator("#confirmation")).to_be_visible()
+    assert page.locator("#routes").input_value() == ""
+    assert records[0]["pair"] not in page.locator("main").text_content()
+    expect(page.locator("#approve")).to_be_disabled()
+    text = page.locator("#confirmation").text_content()
+    assert "Straps app" in text and "provision" in text and "never from a message" in text
+    confirm(page, records, check_value(records))
+    altered = [dict(records[0]), records[1]]
+    altered[0]["send_sha256"] = hashlib.sha256(b"altered").hexdigest()
+    for wrong in ("0000-0000-0000", check_value(altered)):
+        page.locator("#check").fill(wrong)
+        expect(page.locator("#status")).to_have_text("This check value does not match these routes. Retype the value the Straps app shows. If it still differs, select Cancel review and do not approve.")
+        expect(page.locator("#approve")).to_be_disabled()
+        assert [record["pair"] for record in shown(page)] == [HIDDEN, HIDDEN]
+        assert records[0]["pair"] not in page.locator("main").text_content()
+    page.evaluate(f"location.hash = {json.dumps(link(routes(48)))}")
+    expect(page.locator("#status")).to_have_text("Routes filled in from the link. Type the check value from the Straps app.")
+    assert "#" not in page.evaluate("location.href")
+    confirm(page, routes(48))
+    page.locator("#cancel").click()
+    expect(page.locator("#confirmation")).to_be_hidden()
+    page.evaluate(f"location.hash = {json.dumps(link(records))}")
+    confirm(page, records)
+    page.locator("#approve").click()
+    expect(status).to_have_text("Approved pair " + records[0]["pair"] + ".")
+    assert request(40)[0] == 204
+    conflict = [dict(record, id=f"{0xc0 + i:032x}") for i, record in enumerate(records)]
+    page.goto("about:blank")
+    page.goto(ORIGIN + "/admin/" + link(conflict))
+    confirm(page, conflict)
+    with page.expect_response("**/admin/approve/finish") as refused:
+        page.locator("#approve").click()
+    assert refused.value.status == 409
+    expect(status).to_have_text(re.compile(r"^Approval did not complete and the review was cleared\. The relay refused these routes"))
+    expect(page.locator("#confirmation")).to_be_hidden()
+    assert request(40)[0] == 204
+    rejected_links(page)
 
 
 def browser(rebooted):
@@ -91,6 +186,9 @@ def browser(rebooted):
         response = page.goto(ORIGIN + "/admin/")
         assert response.status == 200 and "no-store" in response.headers["cache-control"]
         assert page.evaluate("window.isSecureContext")
+        vector = json.loads(Path(os.environ["STRAPS_PAIRING_FIXTURE"]).read_text())["expected"]
+        assert page.evaluate("text => approvalCheck(text)", vector["routes_json"]) == vector["check"].replace("-", "")
+        assert check_value(json.loads(vector["routes_json"])) == vector["check"]
         status = page.locator("#status")
         if rebooted:
             assert cli("start-pair", check=False).returncode != 0
@@ -108,6 +206,8 @@ def browser(rebooted):
             with page.expect_response("**/admin/approve/start") as denied:
                 page.locator("#approve").click()
             assert denied.value.status == 403 and request(32)[0] == 401
+            expect(status).to_have_text(re.compile(r"^Approval did not complete and the review was cleared\."))
+            expect(page.locator("#confirmation")).to_be_hidden()
             exchange(16, 1)
             assert re.fullmatch(r"[0-9]{9}\n", cli("start-pair").stdout)
         else:
@@ -125,7 +225,8 @@ def browser(rebooted):
             review(page, 16)
             page.locator("#cancel").click()
             expect(page.locator("#approve")).to_be_hidden()
-            review(page, 16)
+            assert "1" in check_value(routes(16))
+            review(page, 16, check_value(routes(16)).replace("1", "I"))
             def pending_assertion(route):
                 body = route.request.post_data_json
                 assert json.loads(body["routes"]) == routes(16)
@@ -141,6 +242,7 @@ def browser(rebooted):
             exchange(16)
             exchange(16, 1)
             assert request(16, method="POST", data=b"persist across reboot")[0] == 201
+            approval_link(page, status)
             credential, = cdp.send("WebAuthn.getCredentials", auth)["credentials"]
             with os.fdopen(os.open(CREDENTIAL, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as f:
                 json.dump(credential, f)
@@ -148,7 +250,27 @@ def browser(rebooted):
         chrome.close()
 
 
+def approve(path):
+    records = json.loads(Path(path).read_text())
+    with sync_playwright() as p:
+        chrome = p.chromium.launch(executable_path=shutil.which("chromium"))
+        context = chrome.new_context(viewport={"width": 375, "height": 812}, is_mobile=True, has_touch=True)
+        page = context.new_page()
+        cdp = context.new_cdp_session(page)
+        cdp.send("WebAuthn.enable")
+        auth = cdp.send("WebAuthn.addVirtualAuthenticator", {"options": {"protocol": "ctap2", "transport": "internal", "hasResidentKey": True,
+                        "hasUserVerification": True, "isUserVerified": True, "automaticPresenceSimulation": True}})
+        cdp.send("WebAuthn.addCredential", {**auth, "credential": json.loads(CREDENTIAL.read_text())})
+        page.goto(ORIGIN + "/admin/" + link(records))
+        confirm(page, records)
+        page.locator("#approve").click()
+        expect(page.locator("#status")).to_have_text("Approved pair " + records[0]["pair"] + ".")
+        chrome.close()
+
+
 if sys.argv[1] == "configure":
     configure()
+elif sys.argv[1] == "approve":
+    approve(sys.argv[2])
 else:
     browser(sys.argv[1] == "rebooted")
