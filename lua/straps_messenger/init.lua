@@ -220,8 +220,19 @@ local function sender_title(buf)
   return 'Untitled task'
 end
 
+local function thread_id(buf)
+  assert(type(buf) == 'number' and buf > 0 and vim.api.nvim_buf_is_loaded(buf), 'Expected a live Straps buffer')
+  local id = vim.b[buf].straps_messenger_thread_id
+  if not id then
+    local bytes = assert(vim.uv.random(16))
+    id = bytes:gsub('.', function(byte) return ('%02x'):format(byte:byte()) end)
+    vim.b[buf].straps_messenger_thread_id = id
+  end
+  return id
+end
+
 local function submit(ctx, settings, text)
-  local body = vim.json.encode({ text = app_text(text), from = sender_title(ctx.bufnr) })
+  local body = vim.json.encode({ text = app_text(text), from = sender_title(ctx.bufnr), thread_id = thread_id(ctx.bufnr) })
   assert(#body <= 49152, 'Message exceeds the 49152-byte JSON payload limit')
   local output, err = helper(ctx, settings, 'send-tracked', body)
   local ok, receipt = pcall(vim.json.decode, output or '')

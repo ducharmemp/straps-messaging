@@ -104,6 +104,7 @@ fn lifecycle() {
         text: "message".into(),
         reply_to: Some("a".repeat(32)),
         from: None,
+        thread_id: None,
     };
     reserve(&store, &mut state, &payload).unwrap();
     check(
@@ -142,6 +143,7 @@ fn lifecycle() {
         text: "\0".repeat(8192),
         reply_to: None,
         from: None,
+        thread_id: None,
     };
     check(
         "encode-failure",
@@ -239,6 +241,7 @@ fn tracked_send_isolates_pending() {
         text: "request".into(),
         reply_to: None,
         from: None,
+        thread_id: None,
     };
     reserve(&store, &mut state, &payload).unwrap();
     let old = serde_json::to_value(&state.pending).unwrap();
@@ -312,6 +315,21 @@ fn titled_send_and_receive() {
         "tracked-editor-from",
         payload.from.as_deref() == Some("session title"),
     );
+    let threaded = br#"{"text":"message","from":"session title","thread_id":"0123456789abcdef0123456789abcdef"}"#;
+    check(
+        "ordinary-thread",
+        send_input(threaded, "send", &editor).is_err(),
+    );
+    check(
+        "app-thread",
+        send_input(threaded, "send-tracked", &app).is_err(),
+    );
+    let no_title = br#"{"text":"message","thread_id":"0123456789abcdef0123456789abcdef"}"#;
+    check(
+        "thread-needs-from",
+        send_input(no_title, "send-tracked", &editor).is_err(),
+    );
+    let payload = send_input(threaded, "send-tracked", &editor).unwrap();
     store.init(app).unwrap();
     let mut state = store.load().unwrap();
     let legacy = serde_json::json!({"id":"a".repeat(32),"text":"old"});
@@ -331,13 +349,28 @@ fn titled_send_and_receive() {
         id: id.clone(),
     });
     let page = receive(&store, &mut state, &mut fake).unwrap();
+    check("receive-from", page[0]["from"] == "session title");
     check(
-        "receive-from",
-        page[0] == serde_json::json!({"from":"session title","id":id,"text":"message"}),
+        "receive-thread",
+        page[0]["thread_id"] == "0123456789abcdef0123456789abcdef",
     );
+    check("receive-id", page[0]["id"] == id);
+    check("receive-text", page[0]["text"] == "message");
     let mut saved = store.load().unwrap();
     check("saved-inbox-from", inbox_page(&saved, 0).unwrap() == page);
     check("legacy-record", page[1] == legacy);
+    let mut null = page[0].clone();
+    null["thread_id"] = serde_json::Value::Null;
+    check(
+        "null-saved-thread",
+        serde_json::from_value::<Message>(null).is_err(),
+    );
+    saved.inbox[1].thread_id = Some("A".repeat(32));
+    check("invalid-saved-thread", inbox_page(&saved, 0).is_err());
+    saved.inbox[1].thread_id = Some("a".repeat(32));
+    saved.inbox[1].from = None;
+    check("untitled-saved-thread", inbox_page(&saved, 0).is_err());
+    saved.inbox[1].thread_id = None;
     saved.inbox[1].from = Some("invalid\n".into());
     check("invalid-saved-from", inbox_page(&saved, 0).is_err());
     saved.inbox[1].from = Some("title".into());
@@ -374,6 +407,7 @@ fn inbox_pages_preserve_replay_history() {
         text,
         reply_to: Some("c".repeat(32)),
         from: None,
+        thread_id: None,
     };
     let head = |number: u32| {
         let id = format!("{number:032x}");
@@ -512,6 +546,15 @@ fn counterfactuals() {
             "untitled-still-accepted",
             "tracked-editor-from",
             "receive-from",
+            "ordinary-thread",
+            "app-thread",
+            "thread-needs-from",
+            "receive-thread",
+            "receive-id",
+            "receive-text",
+            "null-saved-thread",
+            "invalid-saved-thread",
+            "untitled-saved-thread",
             "saved-inbox-from",
             "legacy-record",
             "invalid-saved-from",

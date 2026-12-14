@@ -40,6 +40,7 @@ fn cases() -> Vec<(String, bool)> {
         text: "hello 🦀\n".into(),
         reply_to: Some("a".repeat(32)),
         from: None,
+        thread_id: None,
     };
     let envelope = encode(&key, &context, &payload).unwrap();
     let parts: Vec<String> = envelope.split('.').map(String::from).collect();
@@ -139,9 +140,99 @@ fn cases() -> Vec<(String, bool)> {
             decode(&key, &context, &seal(v2_header.as_bytes(), json.as_bytes())).is_err(),
         );
     }
+    let v3_header = header_text.replace("\"v\":1", "\"v\":3");
+    let threaded = Payload {
+        thread_id: Some("b".repeat(32)),
+        ..titled.clone()
+    };
+    let threaded_json = serde_json::to_vec(&threaded).unwrap();
+    let wire = encode(&key, &context, &threaded).unwrap();
+    let protected: serde_json::Value =
+        serde_json::from_slice(&B64.decode(wire.split('.').next().unwrap()).unwrap()).unwrap();
+    check("v3_version", protected["v"] == 3);
+    check("v3_private_from", protected.get("from").is_none());
+    check("v3_private_thread", protected.get("thread_id").is_none());
+    check(
+        "v3_roundtrip",
+        decode(&key, &context, &wire).unwrap() == threaded,
+    );
+    check(
+        "v3_encode_direction",
+        encode(&key, &reverse, &threaded).is_err(),
+    );
+    let reverse_header = v3_header.replace("editor-to-app", "app-to-editor");
+    check(
+        "v3_decode_direction",
+        decode(
+            &key,
+            &reverse,
+            &seal(reverse_header.as_bytes(), &threaded_json),
+        )
+        .is_err(),
+    );
+    for (name, version) in [
+        ("v1_forbids_thread", &header_text),
+        ("v2_forbids_thread", &v2_header),
+    ] {
+        check(
+            name,
+            decode(&key, &context, &seal(version.as_bytes(), &threaded_json)).is_err(),
+        );
+    }
+    let rejects_v3 =
+        |bytes: &[u8]| decode(&key, &context, &seal(v3_header.as_bytes(), bytes)).is_err();
+    check("v3_missing_thread", rejects_v3(&titled_json));
+    let untitled = Payload {
+        from: None,
+        ..threaded.clone()
+    };
+    check(
+        "v3_encode_missing_from",
+        encode(&key, &context, &untitled).is_err(),
+    );
+    check(
+        "v3_decode_missing_from",
+        rejects_v3(&serde_json::to_vec(&untitled).unwrap()),
+    );
+    for (name, value) in [
+        ("short", "a".repeat(31)),
+        ("long", "b".repeat(33)),
+        ("upper", "A".repeat(32)),
+        ("nonhex", "x".repeat(32)),
+    ] {
+        let bad = Payload {
+            thread_id: Some(value),
+            ..threaded.clone()
+        };
+        check(
+            &format!("v3_encode_{name}"),
+            encode(&key, &context, &bad).is_err(),
+        );
+        check(
+            &format!("v3_decode_{name}"),
+            rejects_v3(&serde_json::to_vec(&bad).unwrap()),
+        );
+    }
+    for (name, value) in [
+        ("null", "null"),
+        ("number", "1"),
+        (
+            "duplicate",
+            r#""aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","thread_id":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb""#,
+        ),
+    ] {
+        let json = format!(r#"{{"text":"x","from":"y","thread_id":{value}}}"#);
+        check(&format!("v3_thread_{name}"), rejects_v3(json.as_bytes()));
+    }
+    let null_thread = br#"{"text":"x","from":"y","thread_id":null}"#;
+    check(
+        "v2_null_thread",
+        decode(&key, &context, &seal(v2_header.as_bytes(), null_thread)).is_err(),
+    );
     for (name, fixture) in [
         ("v1_vector", include_str!("fixtures/known-answer.json")),
         ("v2_vector", include_str!("fixtures/known-answer-v2.json")),
+        ("v3_vector", include_str!("fixtures/known-answer-v3.json")),
     ] {
         let vector: serde_json::Value = serde_json::from_str(fixture).unwrap();
         let decoded = decode(
@@ -199,6 +290,7 @@ fn cases() -> Vec<(String, bool)> {
                 text: "é".repeat(4097),
                 reply_to: None,
                 from: None,
+                thread_id: None,
             })
             .unwrap(),
         ),
@@ -235,7 +327,7 @@ fn cases() -> Vec<(String, bool)> {
             header_text.replacen('{', "{\"v\":1,", 1),
         ),
         ("header_float", header_text.replace("\"v\":1", "\"v\":1.0")),
-        ("header_version", header_text.replace("\"v\":1", "\"v\":3")),
+        ("header_version", header_text.replace("\"v\":1", "\"v\":4")),
         ("header_null", header_text.replace("\"v\":1", "\"v\":null")),
         (
             "header_algorithm",
@@ -312,6 +404,7 @@ fn cases() -> Vec<(String, bool)> {
                 text: "é".repeat(4097),
                 reply_to: None,
                 from: None,
+                thread_id: None,
             },
         )
         .is_err(),
@@ -320,6 +413,7 @@ fn cases() -> Vec<(String, bool)> {
         text: "é".repeat(4096),
         reply_to: None,
         from: None,
+        thread_id: None,
     };
     check(
         "text_boundary",
@@ -329,6 +423,7 @@ fn cases() -> Vec<(String, bool)> {
         text: "\0".repeat(MAX_TEXT),
         reply_to: None,
         from: None,
+        thread_id: None,
     };
     check(
         "conjunctive_limit",

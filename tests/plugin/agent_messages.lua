@@ -45,9 +45,9 @@ end
 local other = state.new_session()
 assert(state.set_session_title(vim.api.nvim_buf_get_name(other), 'Other visible session'))
 vim.api.nvim_set_current_buf(other)
-local function start(tool, input, title, rename)
+local function start(tool, input, title, rename, session)
   calls, result, raced = {}, nil, false
-  buf = state.new_session()
+  buf = session or state.new_session()
   local path = vim.api.nvim_buf_get_name(buf)
   if title then assert(state.set_session_title(path, title)) end
   state.append_text(buf, 'fixture')
@@ -98,13 +98,31 @@ local function received_question(title, rename)
 end
 start('message_app', { text = 'literal\nupdate' }, 'Original 任務', 'Renamed session')
 local p = process(1, 'send-tracked')
-check(vim.deep_equal(vim.json.decode(p.opts.stdin), { text = 'literal\nupdate', from = 'Original 任務' })
+local thread = vim.json.decode(p.opts.stdin).thread_id
+check(type(thread) == 'string' and #thread == 32 and thread:match('^[0-9a-f]+$'), 'thread has 32 lowercase hex digits')
+check(vim.deep_equal(vim.json.decode(p.opts.stdin), { text = 'literal\nupdate', from = 'Original 任務', thread_id = thread })
   and state.session_title(vim.api.nvim_buf_get_name(buf)) == 'Renamed session', 'update snapshots the sending session title before await')
 finish(p, receipt)
 local text = idle()
 check(result[1] and text:find(mid, 1, true) and #calls == 1, 'message_app returns accepted ID without waiting')
+local original = buf
+local function update(session)
+  start('message_app', { text = 'update' }, 'Renamed session', nil, session)
+  local call = process(1, 'send-tracked')
+  finish(call, receipt)
+  idle()
+  return vim.json.decode(call.opts.stdin).thread_id
+end
+local second = update()
+check(second and second ~= thread, 'sessions with the same title have distinct threads')
+check(update(original) == thread, 'a renamed session keeps its thread after another session sends')
+local path = dir .. '/rolled.straps'
+vim.api.nvim_buf_set_name(original, path)
 local max_title = ('🔔'):rep(2048)
-p = received_question(max_title, 'Renamed question')
+start('ask_app', question, max_title, 'Renamed question', original)
+p = process(1, 'send-tracked')
+check(vim.json.decode(p.opts.stdin).thread_id == thread, 'questions keep the update thread after a transcript path change')
+finish(p, receipt)
 check(vim.json.decode(p.opts.stdin).from == max_title and state.session_title(vim.api.nvim_buf_get_name(buf)) == 'Renamed question',
   'question snapshots the sending session title at the UTF-8 byte limit before await')
 local body = vim.json.decode(p.opts.stdin).text
@@ -114,6 +132,9 @@ finish(process(3, 'receive'), vim.json.encode({ unrelated }))
 finish(process(4, 'reply'), vim.json.encode(record))
 text = idle()
 check(result[1] and vim.deep_equal(vim.json.decode(text), record) and #calls == 4, 'answer is the correlated durable reply as data')
+vim.api.nvim_buf_delete(original, { force = true })
+local reopened = update(state.open_session_file(path))
+check(reopened and reopened ~= thread, 'reopening the same transcript starts a new thread')
 for _, bad in ipairs({ '{', vim.json.encode({ status = 'sent', id = 'bad' }), vim.json.encode({ status = 'pending', id = mid }) }) do
   start('ask_app', question)
   finish(process(1, 'send-tracked'), bad)
@@ -187,9 +208,11 @@ for _, title in ipairs({ '', max_title .. 'x', 'bad\nline', 'bad\0nul', 'bad\127
   idle()
 end
 for _, spec in ipairs({ { 'message_app', { text = 'update' } }, { 'ask_app', question } }) do
-  start(spec[1], vim.tbl_extend('force', spec[2], { from = 'agent title' }))
-  text = idle()
-  check(not result[1] and text:find('Unexpected message argument', 1, true) and #calls == 0, 'rejects supplied sender: ' .. spec[1])
+  for _, fields in ipairs({ { from = 'agent title' }, { thread_id = thread } }) do
+    start(spec[1], vim.tbl_extend('force', spec[2], fields))
+    text = idle()
+    check(not result[1] and text:find('Unexpected message argument', 1, true) and #calls == 0, 'rejects supplied ' .. next(fields) .. ': ' .. spec[1])
+  end
 end
 setup(false)
 for _, spec in ipairs({ { 'message_app', { text = 'disabled' } }, { 'ask_app', question } }) do

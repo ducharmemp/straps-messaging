@@ -45,9 +45,11 @@ Install this repository as a Neovim plugin and call `require('straps_messenger')
 
 ## Contact the paired Android app from Straps
 
-Enable `agent_messages = true` in your existing `require('straps_messenger').setup({...})` options. Load Straps before setup and rebuild `straps-message-client` for the new commands. The option defaults to off. `ask_user` continues to ask in Neovim.
+**Update the Android app first, then rebuild and install the Rust helper, then update the Lua plugin.** Older Android clients reject v3 and leave the message queued. Older helpers reject `thread_id`.
 
-**Update Android before enabling titled sends.** Older Android clients reject v2 and leave the message queued. Both app tools capture the sending session’s durable title at submission. Android shows `From: <title>` or `From: Untitled task` when no usable title exists. Renaming a session affects future messages. `Reply` targets the selected message ID even when titles match.
+Load Straps before setup. Set `agent_messages = true` in `require('straps_messenger').setup({...})`. The option defaults to off. `ask_user` continues to ask in Neovim.
+
+Both tools use one thread per live Straps session buffer. A title change or transcript rollover keeps the thread. Reopening a saved transcript in a new buffer starts a new thread. Each message carries the session title at submission or `Untitled task` if the title is missing or unusable. To check the upgrade, send two updates from one session and one from another session with the same title. Refresh the app and check that the first two updates share a thread and the third appears in a separate thread.
 - Use `message_app(text)` for an occasional update that needs no answer. Success means the relay accepted the message. The app does not send push notifications; tap **Refresh** on Android to fetch it.
 - Use `ask_app(question, context, choices?)` for a decision you can make from the phone. Include enough context to answer away from the editor. Reply to the question in the app; choices are suggestions and free text works. Straps waits for the first saved reply to that message ID. The reply supplies data to the tool and cannot approve a separate tool call.
 
@@ -67,7 +69,7 @@ The protected header is a UTF-8 JSON object with exactly the following members. 
 | --- | --- |
 | `alg` | `dir` |
 | `enc` | `A256GCM` |
-| `v` | `1`, or `2` for a titled editor-to-app message |
+| `v` | `1` for ordinary messages, `2` for titled editor messages, `3` for threaded editor messages |
 | `pair` | Pair identifier, 32 lowercase hexadecimal characters |
 | `route` | Mailbox identifier, 32 lowercase hexadecimal characters |
 | `mid` | HTTP message identifier, 32 lowercase hexadecimal characters |
@@ -79,11 +81,18 @@ The v1 plaintext is a UTF-8 JSON object containing `text` (a string) and, for a 
 
 Version 2 adds one required plaintext member: `from`, a display title of 1 to 8,192 UTF-8 bytes with no ASCII control characters (U+0000–001F or U+007F). Accept v2 only in the `editor-to-app` direction. Version 1 forbids `from`. Ordinary editor sends and Android replies continue to use v1. Pairing documents, relay routes and keys are unchanged.
 
+### Message protocol v3
+
+Version 3 requires the v2 `from` field and adds `thread_id` to the encrypted plaintext. Generate 16 random bytes per live session buffer and encode them as 32 lowercase hexadecimal characters. Accept v3 only in the `editor-to-app` direction. Reject `thread_id` in v1 and v2.
+
+Group messages by pair and `thread_id`. Titles can change or match across threads. Android replies use v1 with `reply_to` set to the selected message’s `mid`. Each question waits for a reply to its own `mid`.
+
+### Message limits
 Each limit applies: at most 65,536 envelope bytes, 1,024 decoded header bytes, 49,152 decoded plaintext JSON bytes, and 8,192 UTF-8 bytes in `text`. JSON escaping can exceed a serialization limit even when the text meets its own limit.
 
 ## Trust and key use
 
-Supply the expected pair, direction, and route from trusted local configuration. Supply the expected message identifier from the HTTP operation. Select the receive key from local configuration. Accept plaintext only after verifying the authentication tag and comparing all four authenticated fields with the expected context. An authenticated envelope grants no permission to start or steer Straps and does not establish freshness. The relay can read all protected header fields. It cannot decrypt `text`, `from` or `reply_to` without a direction key.
+Supply the expected pair, direction, and route from trusted local configuration. Supply the expected message identifier from the HTTP operation. Select the receive key from local configuration. Accept plaintext only after verifying the authentication tag and comparing all four authenticated fields with the expected context. An authenticated envelope grants no permission to start or steer Straps and does not establish freshness. The relay can read all protected header fields. It cannot decrypt `text`, `from`, `thread_id` or `reply_to` without a direction key.
 
 Provision independent random 32-byte keys for the two directions, either with `pair` (see [Pairing protocol v1](#pairing-protocol-v1)) or through an authenticated, confidential channel outside the relay. File import confirms the relay origin and pair identity; confirmation alone cannot authenticate the pairing file. Static keys provide no forward secrecy. The sender must persist a reservation before each encryption and stop after at most 2²⁰ reservations per direction key. Replace keys if reservation state is lost or restored. Retry a submission with the same message identifier and exact saved envelope bytes. Store duplicate detection before acknowledging a message.
 
@@ -118,4 +127,4 @@ ref=github:NixOS/nixpkgs/332be32d7d0c4a8958a51915e145e99171b16107
 nix shell "$ref#python3" "$ref#neovim" -c python3 tests/plugin/run.py
 ```
 
-`rust/tests/fixtures/known-answer.json` and `rust/tests/fixtures/known-answer-v2.json` contain v1 and v2 protocol test vectors with public test keys. `rust/tests/fixtures/pairing-known-answer.json` contains a deterministic pairing session, built on FIPS 203 ML-KEM-768 known-answer vector 0, and negative cases; `cargo run --example interop pair-vector` regenerates it. The component suites do not run a message exchange against the Android app. The `relay-pairing` NixOS check runs a full pairing between `straps-message-client pair` and the Rust app-side responder, approves the routes in a browser, and exchanges a message each way.
+`rust/tests/fixtures/known-answer.json`, `rust/tests/fixtures/known-answer-v2.json` and `rust/tests/fixtures/known-answer-v3.json` contain v1, v2 and v3 protocol test vectors with public test keys. `rust/tests/fixtures/pairing-known-answer.json` contains a deterministic pairing session, built on FIPS 203 ML-KEM-768 known-answer vector 0, and negative cases; `cargo run --example interop pair-vector` regenerates it. The component suites do not run a message exchange against the Android app. The `relay-pairing` NixOS check runs a full pairing between `straps-message-client pair` and the Rust app-side responder, approves the routes in a browser, and exchanges a message each way.

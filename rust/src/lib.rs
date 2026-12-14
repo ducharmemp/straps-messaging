@@ -49,6 +49,8 @@ pub struct Payload {
     pub reply_to: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub from: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -59,6 +61,8 @@ struct PayloadFields {
     reply_to: Option<String>,
     #[serde(default, deserialize_with = "present_string")]
     from: Option<String>,
+    #[serde(default, deserialize_with = "present_string")]
+    thread_id: Option<String>,
 }
 
 macro_rules! object_deserialize {
@@ -87,7 +91,7 @@ macro_rules! object_deserialize {
 object_deserialize!(Context, ContextFields);
 object_deserialize!(Payload, PayloadFields);
 
-fn present_string<'de, D: Deserializer<'de>>(
+pub fn present_string<'de, D: Deserializer<'de>>(
     de: D,
 ) -> std::result::Result<Option<String>, D::Error> {
     String::deserialize(de).map(Some)
@@ -144,10 +148,23 @@ pub fn valid_from(value: &str) -> bool {
 }
 
 impl Payload {
+    fn version(&self) -> u64 {
+        if self.thread_id.is_some() {
+            3
+        } else if self.from.is_some() {
+            2
+        } else {
+            1
+        }
+    }
     pub fn validate(&self) -> Result<()> {
         if self.text.len() <= MAX_TEXT
             && self.reply_to.as_deref().is_none_or(id)
             && self.from.as_deref().is_none_or(valid_from)
+            && self
+                .thread_id
+                .as_deref()
+                .is_none_or(|s| self.from.is_some() && id(s))
         {
             Ok(())
         } else {
@@ -172,7 +189,7 @@ impl Header {
     fn validate(&self, context: &Context) -> Result<()> {
         if self.alg == "dir"
             && self.enc == "A256GCM"
-            && (self.v == 1 || (self.v == 2 && context.direction == "editor-to-app"))
+            && (self.v == 1 || (matches!(self.v, 2 | 3) && context.direction == "editor-to-app"))
             && self.pair == context.pair
             && self.route == context.route
             && self.mid == context.mid
@@ -233,7 +250,7 @@ pub fn encode(key: &[u8; 32], context: &Context, payload: &Payload) -> Result<St
     if bytes.len() > MAX_PAYLOAD {
         return Err(Error);
     }
-    let header = Header::new(context, if payload.from.is_some() { 2 } else { 1 });
+    let header = Header::new(context, payload.version());
     header.validate(context)?;
     let header = serde_json::to_vec(&header).map_err(|_| Error)?;
     let header = JweHeader::from_bytes(&header).map_err(|_| Error)?;
@@ -251,7 +268,7 @@ pub fn decode(key: &[u8; 32], context: &Context, envelope: &str) -> Result<Paylo
         return Err(Error);
     }
     let payload: Payload = serde_json::from_slice(&bytes).map_err(|_| Error)?;
-    if payload.from.is_some() != (version == 2) {
+    if payload.version() != version {
         return Err(Error);
     }
     payload.validate()?;

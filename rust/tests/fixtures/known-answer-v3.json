@@ -1,0 +1,15 @@
+{
+  "key": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+  "context": {
+    "pair": "11111111111111111111111111111111",
+    "route": "22222222222222222222222222222222",
+    "mid": "dddddddddddddddddddddddddddddddd",
+    "direction": "editor-to-app"
+  },
+  "payload": {
+    "text": "Known answer ☃",
+    "from": "Fix Android reply keyboard",
+    "thread_id": "0123456789abcdef0123456789abcdef"
+  },
+  "envelope": "eyJhbGciOiJkaXIiLCJlbmMiOiJBMjU2R0NNIiwidiI6MywicGFpciI6IjExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExIiwicm91dGUiOiIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMiIsIm1pZCI6ImRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkIiwiZGlyZWN0aW9uIjoiZWRpdG9yLXRvLWFwcCJ9..SNBqFOYUbCfxuV1t.wpqByFByIsKf6sxXOVn2t-0NEcJDUBUHfL92gta_6hWeKF8nkNY3smhuNTwqhU_0m4wKt6VpeYEHPa-lSaTqKk6fWLCwEcq2bz1E7sa54RK8xvLH_En_cnrjLYNvFdZG41kfTH7V4VPRux9OlPU.K37H_2aOLYEVjsDd3ONDGQ"
+}

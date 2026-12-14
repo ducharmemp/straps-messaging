@@ -41,10 +41,24 @@ struct Pending {
 struct Message {
     id: String,
     text: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "straps_message_client::present_string",
+        skip_serializing_if = "Option::is_none"
+    )]
     reply_to: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "straps_message_client::present_string",
+        skip_serializing_if = "Option::is_none"
+    )]
     from: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "straps_message_client::present_string",
+        skip_serializing_if = "Option::is_none"
+    )]
+    thread_id: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -298,6 +312,7 @@ impl Relay for Http {
 
 fn send_input(bytes: &[u8], cmd: &str, pairing: &Pairing) -> Result<Payload> {
     let payload: Payload = serde_json::from_slice(bytes)?;
+    payload.validate()?;
     if payload.from.is_some() && !(cmd == "send-tracked" && pairing.role == "editor") {
         return Err("from requires an editor send-tracked command".into());
     }
@@ -369,6 +384,7 @@ fn receive(store: &Store, state: &mut State, relay: &mut impl Relay) -> Result<s
                 text: payload.text,
                 reply_to: payload.reply_to,
                 from: payload.from,
+                thread_id: payload.thread_id,
             });
             store.save(state)?;
         } else {
@@ -444,6 +460,10 @@ impl Message {
                 .from
                 .as_deref()
                 .is_some_and(|s| pairing.role != "app" || !straps_message_client::valid_from(s))
+            || self
+                .thread_id
+                .as_deref()
+                .is_some_and(|s| self.from.is_none() || !valid_hex(s, 32))
             || self
                 .reply_to
                 .as_deref()
