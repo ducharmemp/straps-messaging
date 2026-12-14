@@ -1,0 +1,17 @@
+{
+  "key": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+  "context": {
+    "pair": "11111111111111111111111111111111",
+    "route": "33333333333333333333333333333333",
+    "mid": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+    "direction": "app-to-editor"
+  },
+  "payload": {
+    "text": "Known answer ☃",
+    "reply_to": "dddddddddddddddddddddddddddddddd",
+    "thread_id": "0123456789abcdef0123456789abcdef",
+    "seq": 42,
+    "sent_at": 1800000000000
+  },
+  "envelope": "eyJhbGciOiJkaXIiLCJlbmMiOiJBMjU2R0NNIiwidiI6NCwicGFpciI6IjExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExIiwicm91dGUiOiIzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMyIsIm1pZCI6ImVlZWVlZWVlZWVlZWVlZWVlZWVlZWVlZWVlZWVlZWVlIiwiZGlyZWN0aW9uIjoiYXBwLXRvLWVkaXRvciJ9..7VfCKf2oCOjXEViB.rHiiab_NupDEDyzlnQWmnjCxDZaacWOE5-Zximac10tCxnX0RflztNjNs9CmLk5pZ26l9I5Q3GPePKaFFzE8yBhjBgtPwvFsg1K4GZkqjVrx4wJe7aslcd9qalL6dZveZXBNC8XerdUODhZabvOK9uZyvOa_FmnXuaY0n4cVz62PUTqf2w1BxbW1kC1vKIiAySVduoWHUlMa.F6gP_QL2-hkBnJ-YCVFraw"
+}

@@ -1,25 +1,32 @@
 # Straps relay
 
-Run `straps-relay` to queue opaque messages between a Straps editor and an app while either is offline. Clients authenticate each other's keys through a pairing code or outside the relay, and encrypt before upload. Neither the Rust service nor Apache Kvrocks receives message keys. The service accepts opaque bytes and cannot detect a plaintext upload.
+Run `straps-relay` to queue encrypted messages between a Straps editor and the Android app while either is offline. Clients authenticate each other's keys through a pairing code or outside the relay, and encrypt before upload. Neither the Rust service nor Apache Kvrocks receives message keys. The service accepts encrypted bytes that it does not parse and cannot detect a plaintext upload.
+
+The relay is part of [straps-messaging](../README.md). For the order of the whole setup (helper, relay, Android app, pairing), follow [Get started](../README.md#get-started). Requirements: a Linux host (the flake builds for `x86_64-linux` and `aarch64-linux`), a public DNS name, and an HTTPS proxy in front of the relay.
 
 ## Deploy on NixOS
 
-Add the repository's root flake to the host flake's inputs and lock the revision. For a private checkout, give the deployment machine access to the repository. The guest does not need repository credentials.
+Add the repository's root flake to the host flake's inputs and lock the revision. For a private checkout, give the deployment machine access to the repository. The relay host that receives the deployment does not need repository credentials.
 
 ```nix
 inputs.straps-messaging.url = "github:ducharmemp/straps-messaging";
 ```
 
-Add the module to the host's NixOS configuration:
+Add the module to the `modules` list of the host's `nixpkgs.lib.nixosSystem` call, where `inputs` holds the host flake's inputs:
 
 ```nix
-{
-  imports = [ straps-messaging.nixosModules.default ];
-  services.straps-relay.enable = true;
-}
+modules = [
+  inputs.straps-messaging.nixosModules.default
+  {
+    services.straps-relay.enable = true;
+    services.straps-relay.adminOrigin = "https://relay.example.org";
+  }
+];
 ```
 
-Make `straps-messaging` available from the host flake's inputs when constructing the NixOS configuration. Install the `relay` object from the [manual provisioning](../README.md#provision-manually) as `/etc/straps-relay/relay.json`, owned by `root` with mode `0600`. Set `services.straps-relay.configFile` to an absolute runtime path to use a different location. Keep the JSON out of Nix source and the store. Its `listen` address must use loopback.
+The module also runs a dedicated Kvrocks instance (`straps-relay-kvrocks.service`, data in `/var/lib/straps-relay-kvrocks`); do not set one up yourself.
+
+`adminOrigin` turns on phone approval and the pairing slots; [Get started](../README.md#get-started) needs it for code pairing. Omit it only for a relay whose pairs you all provision manually. [Approve a pair from a phone](#approve-a-pair-from-a-phone) describes the option. Install the `relay` object from the [first pair's provisioning output](../README.md#provision-the-first-pair) (or from [manual provisioning](#provision-a-pair-manually)) as `/etc/straps-relay/relay.json`, owned by `root` with mode `0600`. Set `services.straps-relay.configFile` to an absolute runtime path to use a different location. Keep the JSON out of Nix source and the store. Its `listen` address must use loopback.
 
 Activate the NixOS configuration through the host's deployment command. **On a new database, run initialization once.** Verify that both units start and that an authenticated read of an empty mailbox returns `204`:
 
@@ -30,11 +37,17 @@ systemctl is-active straps-relay-kvrocks.service
 systemctl is-active straps-relay.service
 ```
 
-Get the receive credential from the client setup and send the authenticated request over loopback as described below. Follow the [HTTPS proxy requirements](#https-proxy) for remote clients. The module does not open a firewall port or configure a proxy.
+Check the empty mailbox from the machine that holds the private provisioning output `provision.json`, in bash. Over loopback, forward the port first with `ssh -L 8080:127.0.0.1:8080 <relay host>`; once the proxy runs, use the HTTPS origin instead of `http://127.0.0.1:8080`. The command prints `204`:
+
+```sh
+curl -s -o /dev/null -w '%{http_code}\n' \
+  -H @<(jq -r '"Authorization: Bearer " + .editor.receive.token' provision.json) \
+  "http://127.0.0.1:8080/v1/mailboxes/$(jq -r .editor.receive.route provision.json)"
+```
+
+The `-H @<(...)` form keeps the bearer token out of the command line. Follow the [HTTPS proxy requirements](#https-proxy) for remote clients. The module does not open a firewall port or configure a proxy.
 
 Back up `/var/lib/straps-relay-kvrocks` and the relay JSON through a private backup process. See [registry upgrades and recovery](#registry-upgrades-and-recovery) before upgrading or restoring. Restart `straps-relay.service` after replacing the JSON or recovering a lost Kvrocks connection. Keep the existing static routes when editing the config. Do not rerun initialization on an existing database.
-
-From the repository root, run `nix flake check path:. -L` to build the relay and the Rust client and run the NixOS VM checks, including `relay-pairing`, which pairs a machine and a test responder through the relay and approves the routes in a browser.
 
 ## Configure and run without the NixOS module
 
@@ -52,7 +65,7 @@ Each route object has five fields:
 | `send_sha256` | Send token digest |
 | `receive_sha256` | Receive token digest |
 
-From `relay/` in the messaging repository, build with `cargo build --locked`. Start against an empty Kvrocks instance and run:
+From `relay/` in the messaging repository, build with `cargo build --locked`, which needs the Rust toolchain (`cargo`). Start against an empty Kvrocks instance and run:
 
 ```sh
 export STRAPS_RELAY_KVROCKS_URL=redis://127.0.0.1:6666/
@@ -60,13 +73,13 @@ export STRAPS_RELAY_KVROCKS_URL=redis://127.0.0.1:6666/
 ./target/debug/straps-relay serve relay.json
 ```
 
-Run `init` once. Inspect the exit status before serving. In a second terminal, send an authenticated `GET /v1/mailboxes/{route}` with the receive credential over loopback. An unused mailbox returns `204` and `Cache-Control: no-store`. The relay refuses to serve if the registry is missing or if the config omits or remaps a registered static route. Restart with updated static digests to rotate static credentials. Never assign a registered pair or route to a different client. The service has no route retirement command. Restart the relay after restoring a lost Kvrocks connection.
+Run `init` once. Inspect the exit status before serving. In a second terminal, send an authenticated `GET /v1/mailboxes/{route}` with the receive credential over loopback, using the `curl` command in [Deploy on NixOS](#deploy-on-nixos). An unused mailbox returns `204` and `Cache-Control: no-store`. The relay refuses to serve if the registry is missing or if the config omits or remaps a registered static route. Restart with updated static digests to rotate static credentials. Never assign a registered pair or route to a different client. The service has no route retirement command. Restart the relay after restoring a lost Kvrocks connection.
 
 ## Approve a pair from a phone
 
 Phone approval lets a relay operator add a pair to a running relay. Manual static configuration remains available. The admin page uses a passkey through WebAuthn (the Web Authentication API) to approve routes. The pairing slots that `straps-message-client pair` uses need the admin page, because code-paired routes are approved there.
 
-To enable phone approval on NixOS:
+### Enable phone approval on NixOS
 
 1. Set `services.straps-relay.adminOrigin = "https://relay.example.org";` to the fixed public HTTPS origin served by your trusted proxy. Use the origin only, without `/admin/`. The admin origin must equal the mailbox origin that clients use, because the app opens `<pairing origin>/admin/`. The default is `null`, which leaves the admin page, control socket and pairing slots disabled.
 2. Setting `adminOrigin` also enables the pairing slots. Set `services.straps-relay.pairing.enable = false` to keep them off. The module refuses `pairing.enable` without `adminOrigin`. The NixOS service manages its runtime directory.
@@ -74,11 +87,13 @@ To enable phone approval on NixOS:
 4. When the slots are enabled, check that the proxy passes the `Slot-Expires-In` response header: run `head -c 33 /dev/zero | curl -s -D - -o /dev/null -X PUT -H 'Content-Type: application/octet-stream' --data-binary @- https://relay.example.org/v1/pairing/$(openssl rand -hex 16)/1` and expect `201` with a `slot-expires-in` header. Without that header every pairing fails right after the code appears. The check holds one of the 16 slots for 300 seconds.
 5. Check that the proxy serves the admin page: `curl -s -o /dev/null -w '%{http_code}\n' https://relay.example.org/admin/` prints `200`.
 
-To enable phone approval without the module:
+### Enable phone approval without the module
 
 1. Set `STRAPS_RELAY_ADMIN_ORIGIN` for `serve` to the public HTTPS origin, and create `/run/straps-relay-admin` at each boot with mode `0700` and the relay service account as owner.
 2. Set `STRAPS_RELAY_PAIRING=1` for `serve` to enable the slots, or leave the variable unset to disable them. Any other value stops the relay before it contacts Kvrocks. The relay accepts `STRAPS_RELAY_PAIRING=1` without an admin origin, but code-paired routes then have no page to approve them, so set both.
-3. Verify the slots and the admin page with the `curl` commands of NixOS steps 3 to 5.
+3. Verify the slots and the admin page with the `curl` commands of [Enable phone approval on NixOS](#enable-phone-approval-on-nixos) steps 3 to 5.
+
+The steps below run `sudo straps-relay`, the command the NixOS module installs. Without the module, run the binary you built instead, for example `sudo ./target/debug/straps-relay start-pair` from `relay/`.
 
 If a standalone restart reports `cannot bind admin control socket`, stop the relay, verify no relay process is running, and remove the stale `control.sock` from that directory before starting the relay.
 
@@ -94,52 +109,101 @@ A synced passkey can work on other devices in the same account. The passkey veri
 
 Skip enrollment once the phone holds the approver credential. The phone needs no new enrollment code or host login.
 
-After a code pairing, select **Approve on relay** in the Straps app. The browser opens `/admin/#routes=…`; the page removes the fragment from the address bar, hides the route paste box, and opens the review of the two routes. The paste box returns after **Cancel review** or after an approval attempt. The link carries no label, and the page rejects links with any other member, so a link sender cannot place text on the page. The app copies the check value to the clipboard when you select **Approve on relay**; paste it into the **Check value** field, or type the value the Straps app shows. The page hides the pair ID and keeps approval disabled until the typed value matches the routes. Paste the check value only right after you select **Approve on relay** in the Straps app. Otherwise read it from the app or from your own `provision` output, never from a message: anyone can send an approval link, and a sender can include the check value of their own routes. The fragment enters browser history before the page removes it; route IDs and digests are not secrets. Once the value matches, the page shows the pair ID: approve only if it equals the pair ID that the Straps app and the machine's `pair` output show. Verify activation from the machine: run `echo '{"text":"paired"}' | straps-message-client --state DIR send`, expect `{"status":"sent","pending":0}`, and expect the message under the machine's label after **Refresh inbox** on the phone. A `409` approval failure means the relay holds different routes for that pair, a route ID belongs to another pair, or the relay is at its pair limit; approving the same routes again fails the same way.
+After a code pairing, select **Approve on relay** in the Android app. The browser opens `/admin/#routes=…`; the page removes the fragment from the address bar, hides the route paste box, and opens the review of the two routes. The paste box returns after **Cancel review** or after an approval attempt. The link carries no label, and the page rejects links with any other member, so a link sender cannot place text on the page.
 
-For a manually provisioned pair:
+The app copies the check value to the clipboard when you select **Approve on relay**; paste it into the **Check value** field, or type the value the Android app shows. The page hides the pair ID and keeps approval disabled until the typed value matches the routes. Paste the check value only right after you select **Approve on relay** in the Android app. Otherwise read it from the app or from your own `provision` output, never from a message: anyone can send an approval link, and a sender can include the check value of their own routes. The fragment enters browser history before the page removes it; route IDs and digests are not secrets.
 
-1. On the trusted provisioning machine, extract the bare two-route array from the new pair's private provisioning output: `jq '.relay.routes' provision.json > routes.json`. Transfer only that array to the phone over an authenticated channel and enter it on the admin page. **Never paste the whole provisioning output, an `app` or `editor` bundle, raw bearer tokens, or message keys into the page.**
-2. Select **Review routes** and type the `check` value from the provisioning output. Provisioning output from a client older than the pairing release has no `check` member; provision that pair again with the current client. Compare the full pair ID, both route IDs and directions, and each route's full `send_sha256` and `receive_sha256` digests on the page with the original values on the trusted machine. If any value differs, stop. Otherwise approve with the enrolled authenticator. Verify activation by reading a new, empty mailbox with its receive credential; expect `204`.
+Once the value matches, the page shows the pair ID: approve only if it equals the pair ID that the Android app and the machine's `pair` output show. Verify activation from the machine: run `echo '{"text":"paired"}' | straps-message-client --state "$state" send`, where `$state` is the helper's state directory, expect `{"status":"sent","pending":0}`, and expect the message under the machine's label after **Refresh inbox** on the phone.
+
+A `409` approval failure means the relay holds different routes for that pair, a route ID belongs to another pair, or the relay is at its pair limit; approving the same routes again fails the same way.
+
+To approve a manually provisioned pair, follow [Provision a pair manually](#provision-a-pair-manually).
 
 The relay stores approved routes in Kvrocks. They take effect without a restart and survive restarts without entries in the static JSON. To revoke a lost or unwanted approver, run `sudo straps-relay revoke-approver` on the relay host. Revocation prevents further approvals with that credential. It does not disable existing channels or revoke their send and receive credentials.
 
+## Provision a pair manually
+
+Provision a pair by hand to add it without the pairing slots. `$state` is the helper's state directory from [Install the helper](../README.md#install-the-helper). The [helper README](../rust/README.md#secret-handling-and-durable-state) lists the rules for handling the secret output.
+
+1. In a new private directory, run `straps-message-client --state "$state" provision https://relay.example.org 127.0.0.1:8080` with standard output redirected into a new private file (`umask 077`). The output contains secret `editor` and `app` objects, a `relay` object containing bearer digests, and a `check` value for phone approval. Do not paste the file into a transcript. Separate the objects without printing them to a terminal.
+2. Register the pair's two routes in one of two ways:
+   - **Manual configuration:** On a new relay, install only the `relay` object as the static config. On an existing relay, append the two routes to the config, keep all existing static routes, and restart the service. See [Deploy on NixOS](#deploy-on-nixos).
+   - **Phone approval:** On a running relay with phone approval enabled and an enrolled approver (see [Approve a pair from a phone](#approve-a-pair-from-a-phone)), register the pair without editing the config. On the trusted provisioning machine, extract the bare two-route array from the private provisioning output: `jq '.relay.routes' provision.json > routes.json`. Transfer only that array to the phone over an authenticated channel and enter it on the admin page. **Never paste or submit the whole provisioning output, an `app` or `editor` bundle, raw bearer tokens, or message keys to the page or the relay.**
+3. For phone approval, select **Review routes** and type the `check` value from the trusted provisioning output, never a value from a message. The page reveals the pair ID and enables approval only when the value matches the pasted routes. Provisioning output from a client older than the pairing release has no `check` member; provision that pair again with the current client. Compare the full pair ID, both route IDs and directions, and each route's full `send_sha256` and `receive_sha256` digests on the page with the original values on the trusted machine. If any value differs, stop. Otherwise approve with the enrolled authenticator.
+4. Pass the `editor` object on stdin to `straps-message-client --state "$state" init`. Transfer the `app` object through an authenticated, confidential channel. Import it on Android with the document picker and confirm the origin and pair ID. Remove the secret transfer copies after import.
+5. Verify activation by reading the new pair's empty mailbox with its receive credential, using the `curl` command in [Deploy on NixOS](#deploy-on-nixos); expect `204`.
+
+Never reimport an old bundle after losing or restoring state; provision a fresh pair. The clients cannot detect reuse after total local state loss.
+
 ## Registry upgrades and recovery
 
-Upgrading a NixOS relay that sets `adminOrigin` to the pairing release enables the unauthenticated pairing slots under `/v1/pairing/` (16 slots, 4 KiB per message, in memory). Set `services.straps-relay.pairing.enable = false` before upgrading to keep them off. After the upgrade, run the probes in [Approve a pair from a phone](#approve-a-pair-from-a-phone) step 3: `404` means the slots stayed off and `415` means they are on. Before upgrading an existing relay, back up its Kvrocks data and matching static JSON. Use the existing static route set, without adding pairs, for the first start against the existing database. Add new pairs after migration. **Do not downgrade the relay binary after registry migration.** The pairing release does not change the Kvrocks format, so downgrading from it to the release before it keeps the registry readable; the older relay answers `404` under `/v1/pairing/` and serves the older admin page without the check value. That page ignores the app's approval link, so approve code pairs finished before the downgrade after upgrading again, or pair them again.
+Upgrading a NixOS relay that sets `adminOrigin` to the pairing release enables the unauthenticated pairing slots under `/v1/pairing/` (16 slots, 4 KiB per message, in memory). Set `services.straps-relay.pairing.enable = false` before upgrading to keep them off. After the upgrade, run the probes in [Enable phone approval on NixOS](#enable-phone-approval-on-nixos) step 3: `404` means the slots stayed off and `415` means they are on. Before upgrading an existing relay, back up its Kvrocks data and matching static JSON. Use the existing static route set, without adding pairs, for the first start against the existing database. Add new pairs after migration. **Do not downgrade the relay binary after registry migration.** The pairing release does not change the Kvrocks format, so downgrading from it to the release before it keeps the registry readable; the older relay answers `404` under `/v1/pairing/` and serves the older admin page without the check value. That page ignores the app's approval link, so approve code pairs finished before the downgrade after upgrading again, or pair them again.
+
+Relays before the latest-slot release answer `405` to `PUT` and `GET` on `/v1/mailboxes/{route}/latest`; the helper then reports the slot as unsupported and retries hourly, and the phone shows no session list. Downgrading from the latest-slot release leaves the `straps-relay:v1:latest:` keys in Kvrocks until their seven-day expiry; the older relay ignores them. To check that a relay supports the slot, run `curl -s -o /dev/null -w '%{http_code}\n' https://relay.example.org/v1/mailboxes/00000000000000000000000000000000/latest` against the HTTPS origin, then the same command with `-X PUT`: `401` from both means the relay and proxy pass the slot, `405` means the relay is older, and any other status means the proxy rejects that method on the slot.
+
+Relays before the waiting-read release ignore query strings on mailbox reads. The waiting-read release answers `400` to any mailbox read query other than `wait=1` to `wait=8`; the helper and the Android app send none other. To check that a relay supports waiting, run the empty-mailbox `curl` command in [Deploy on NixOS](#deploy-on-nixos) with `?wait=2` appended to the URL and `-w '%{http_code} %{time_total}\n'`, against an empty mailbox no editor is watching. A relay that supports waiting prints `204` after about 2 seconds; an older relay prints `204` at once. `200` means a message is queued, so the mailbox is not empty: receive it on the editor machine with `straps-message-client receive` and run the check again. `503` means 8 waiting reads are open on the route or 64 on the relay: close Neovim on the editor machine and run the check again. Run it through the HTTPS origin as well to check that the proxy passes the query string. On a paired editor machine without `provision.json`, use the check in the main README's [Upgrading](../README.md#upgrading) section, which reads the pairing from the helper's state.
 
 A backup records the approver and dynamic routes as they existed at backup time. Restoring an older backup can reinstate a revoked approver and lose pairs approved since the backup. Keep the relay inaccessible to remote clients during recovery. Check the restored registry and revoke any approver whose current authority you cannot confirm before reopening access.
 
 ## HTTPS proxy
 
-Put HTTPS in front of the relay's loopback HTTP listener for remote clients. Pass `/v1/pairing/` requests through like mailbox requests. The admin page response sends `Cross-Origin-Opener-Policy: same-origin`; do not strip it. Run the proxy and relay on a trusted host or an isolated network where untrusted processes cannot bind the relay's port while it is down. Disable proxy caching. Do not log request or response bodies, authorization headers, or acknowledgment headers. Omit mailbox request paths from access logs if route and message IDs must stay out of logs. Pairing slot paths carry the slot ID, which derives from the pairing code: a log reader can test code guesses offline (infeasible at 128 bits) and can read that slot's public keys and ciphertext for 300 seconds. Omit `/v1/pairing/` paths from access logs if that matters to you. Slot write bodies carry the write secret `W`, so never log request bodies. Pass the `Slot-Expires-In` response header; clients refuse slot replies without it.
+Put HTTPS in front of the relay's loopback HTTP listener for remote clients. On NixOS, this nginx configuration meets the proxy settings below; it is the configuration that the repository's NixOS tests use, with an ACME (Let's Encrypt) certificate in place of the test certificate. Replace the host name and email address:
+
+```nix
+{
+  services.nginx = {
+    enable = true;
+    appendHttpConfig = "access_log off;";
+    virtualHosts."relay.example.org" = {
+      forceSSL = true;
+      enableACME = true;
+      locations."/" = {
+        proxyPass = "http://127.0.0.1:8080";
+        extraConfig = "proxy_set_header Host $host;";
+      };
+    };
+  };
+  security.acme.acceptTerms = true;
+  security.acme.defaults.email = "admin@example.org";
+  networking.firewall.allowedTCPPorts = [ 80 443 ];
+}
+```
+
+nginx passes response headers, including `Slot-Expires-In` and `Cross-Origin-Opener-Policy`, and caches nothing unless configured to. `access_log off` keeps request paths out of the logs. Verify the proxy with the `curl` probes in [Enable phone approval on NixOS](#enable-phone-approval-on-nixos) steps 3 to 5, and with the waiting read in [Registry upgrades and recovery](#registry-upgrades-and-recovery).
+
+Every proxy must meet these requirements. Pass `/v1/pairing/` requests and `PUT` and `GET` on `/v1/mailboxes/{route}/latest` through like mailbox requests. The admin page response sends `Cross-Origin-Opener-Policy: same-origin`; do not strip it. Run the proxy and relay on a trusted host or an isolated network where untrusted processes cannot bind the relay's port while it is down. Disable proxy caching. Do not log request or response bodies, authorization headers, or acknowledgment headers. Omit mailbox request paths from access logs if route and message IDs must stay out of logs. Pairing slot paths carry the slot ID, which derives from the pairing code: a log reader can test code guesses offline (infeasible at 128 bits) and can read that slot's public keys and ciphertext for 300 seconds. Omit `/v1/pairing/` paths from access logs if that matters to you. Slot write bodies carry the write secret `W`, so never log request bodies. Pass the `Slot-Expires-In` response header; clients refuse slot replies without it. Do not half-close upstream connections after sending a request: the relay drops a request whose connection reaches end of input before it answers. Close the upstream connection when the client disconnects; the relay frees a waiting read's permits only when that connection closes, and nginx closes it unless `proxy_ignore_client_abort` is on. Pass the query string of mailbox reads unchanged; a proxy that drops `?wait=N` turns each waiting read into a plain read, and the editor's watch stops as if the relay were too old. Set the proxy's upstream read timeout to at least 15 seconds, because a waiting mailbox read can take up to 10 seconds; nginx's default `proxy_read_timeout` is 60 seconds.
 
 ## HTTP protocol
 
-Use `Authorization: Bearer <token>` on each mailbox request. A credential applies to one role on one route. Unauthorized requests return `401`. The relay provides no session discovery.
+Use `Authorization: Bearer <token>` on each mailbox request. A credential applies to one role on one route. Unauthorized requests return `401`. The relay provides no session discovery; the helper's `sync` command publishes the editor's encrypted session list in the latest slot of its `editor-to-app` route, which only holders of that route's tokens can write or read.
 
 | Operation | Request | Response |
 | --- | --- | --- |
 | Submit | `POST /v1/mailboxes/{route}/{id}`, `Content-Type: application/octet-stream`, raw ciphertext body, send token | `201` new; `204` identical queued retry; `409` same queued ID with different bytes; `429` mailbox full; `413` body too large |
-| Read oldest | `GET /v1/mailboxes/{route}`, receive token | `200` with ciphertext and `Message-Id` and `Ack-Token` headers; `204` empty |
+| Read oldest | `GET /v1/mailboxes/{route}`, receive token; optional query `?wait=N`, `N` from 1 to 8 | `200` with ciphertext and `Message-Id` and `Ack-Token` headers; `204` empty; `400` any query other than `wait=1` to `wait=8`; `503` relay busy or backend unavailable |
 | Acknowledge | `DELETE /v1/mailboxes/{route}`, receive token and `Ack-Token` header | `204` removed; `404` stale, expired, or no matching head |
+| Write latest | `PUT /v1/mailboxes/{route}/latest`, `Content-Type: application/octet-stream`, `Message-Id` header (32 lowercase hex), raw ciphertext body, send token | `204` stored, replacing any earlier envelope; `400` missing, repeated or malformed `Message-Id`, empty body, or an upload that ended early; `413` body over 64 KiB; `415` other content type; `408` body not received within 5 seconds; `503` relay busy or backend unavailable |
+| Read latest | `GET /v1/mailboxes/{route}/latest`, receive token | `200` with ciphertext, `Message-Id` and `Content-Type: application/octet-stream`; `204` nothing stored or expired; `503` relay busy or backend unavailable |
 | Write pairing message | `PUT /v1/pairing/{slot}/{n}`, `n` from 1 to 5, `Content-Type: application/octet-stream`; body `SHA-256(W) ‖ message` for `n = 1`, otherwise `W ‖ message` | `201` stored; `204` identical rewrite (`n ≥ 2`); `409` slot exists (`n = 1`) or index holds different bytes; `403` wrong `W`; `404` unknown slot, writes closed, slot ID not 32 lowercase hex characters, or `n` outside 1 to 5; `400` empty message, a body of exactly 32 bytes, an `n = 1` body under 32 bytes, or an upload that ended early; `403` an `n ≥ 2` body under 32 bytes; `413` message over 4 KiB; `415` other content type; `429` 16 live slots; `408` body not received within 5 seconds; `503` relay busy (nothing stored; resend) |
 | Read pairing message | `GET /v1/pairing/{slot}/{n}` | `200` with the message; `204` not yet written; `404` unknown or expired slot, or malformed slot ID or `n`; `503` relay busy (resend; the relay checks capacity before the slot, so a malformed request can also get `503`) |
 
 Pairing slots need no bearer token. They exist only when pairing is enabled; otherwise both routes return `404`. Responses with status `200`, `201` and `204` for a live slot carry `Slot-Expires-In`, the whole seconds until writes stop, rounded down; after writes stop, reads carry `0`. Error responses omit it. Slots accept writes for 270 seconds and serve reads for 300 seconds after creation, and live only in relay memory, so a restart ends every pairing session. The relay stores each index once and never sees the pairing code. Anyone who can reach the relay can create slots; filling all 16 blocks pairing until slots expire (availability only). The relay serves at most 8 pairing requests at once and holds a request's permit for up to 5 seconds while its body arrives, so slow uploads from anyone can delay pairing; clients resend on `503` until the session ends, and mailbox requests use separate permits.
 
-Use a fresh random 16-byte message ID encoded as 32 lowercase hexadecimal characters for each message. Retry with the same ID and bytes. A `503` indicates that the relay could not complete the request or determine the result. If a message has left the queue, retrying its ID can enqueue it again. Use one logical receiver per route. Authenticate the route and message ID as part of the encrypted message. Persist duplicate detection and process or save the message before acknowledging. Keep duplicate detection independent of the relay's retention window; the relay can replay or suppress envelopes. Never treat an opaque relay acknowledgment as an instruction or a permission grant.
+With `?wait=N`, the relay answers at once when the mailbox holds a message. Otherwise it holds the request until a message arrives on that route or `N` seconds pass, then reads the head once more, so the response arrives within `N` + 2 seconds. A `204` can arrive before `N` seconds when a receive on the same route acknowledged the new message first. When all 32 mailbox request permits are busy as a waiting read reads the mailbox, it treats the mailbox as empty: it waits for a new message on the route or the deadline, then reads once more, and returns `204` if the permits are still busy, even if a message is queued; the next read returns it. The relay holds at most 64 waiting requests, and at most 8 per route; beyond either limit it returns `503`. Any authenticated client can hold waiting requests on the routes it can read, so a client with receive tokens for 8 routes can fill all 64 and make every other pair's waiting reads return `503` until it stops (availability only; plain reads and submits keep working while connection permits remain). Each waiting read also holds one of the 128 connection permits for up to `N` + 2 seconds. Such a client also learns how many waiting reads other pairs hold, which shows when their editors watch or their agents wait in `ask_app`. Waiting requests do not count against the 32 concurrent mailbox requests until they read the mailbox. A relay restart that lasts more than about 2 seconds makes each watching editor report errors after its third failed wait in a row, then retry every 30 seconds. The NixOS module restarts a crashed relay after 5 seconds (`RestartSec`), so every crash produces that report, and a message that arrives after the restart can reach a watching editor up to about 30 seconds late.
+
+Use a fresh random 16-byte message ID encoded as 32 lowercase hexadecimal characters for each message. Retry with the same ID and bytes. The latest slot is the exception: each write replaces the slot, so the helper encrypts every write under a new ID and never retries saved bytes. A `503` indicates that the relay could not complete the request or determine the result. If a message has left the queue, retrying its ID can enqueue it again. Use one logical receiver per route: one client state, which can run several waiting requests at once but serializes receive and acknowledge. Authenticate the route and message ID as part of the encrypted message. Persist duplicate detection and process or save the message before acknowledging. Keep duplicate detection independent of the relay's retention window; the relay can replay or suppress envelopes. The helper rejects a replayed v4 message by its sequence number, which outlives the inbox record; it detects v1 to v3 duplicates by message ID only while the record remains in its inbox. Never treat an opaque relay acknowledgment as an instruction or a permission grant.
 
 ## Storage and limits
 
-Each mailbox holds up to 64 envelopes and 1 MiB of payload. One envelope can contain 1 to 65,536 bytes. A mailbox refuses new messages when full. The relay checks for expired entries during requests and attempts a cleanup once per minute. If cleanup fails, expired entries remain until a request or cleanup succeeds. The retention target is seven days. If the clock moves backward, the relay sets each new deadline no earlier than the previous live tail's deadline to keep expiration order. A forward clock jump can expire entries sooner.
+Each mailbox holds up to 64 envelopes and 1 MiB of payload. One envelope can contain 1 to 65,536 bytes. A mailbox refuses new messages when full. Each route also has one latest slot of up to 64 KiB, stored under `straps-relay:v1:latest:{route}` with a seven-day expiry from its last write; it does not count against the mailbox limits. The relay checks for expired mailbox entries during requests and attempts a cleanup once per minute. If cleanup fails, expired mailbox entries remain until a request or cleanup succeeds. Kvrocks removes a latest slot on its own expiry timer, and the relay answers `204` for a slot past its stored deadline. The retention target is seven days. If the clock moves backward, the relay sets each new mailbox deadline no earlier than the previous live tail's deadline to keep expiration order; a latest slot write sets its deadline seven days from the relay's clock. A forward clock jump can expire entries sooner. The relay keeps one in-memory wake-up entry per route that has had a waiting read, until it restarts.
 
-The relay and Kvrocks see route and message identifiers, sizes, and timing. Use private storage for Kvrocks logs and backups. Deletion from the queue does not erase copies in logs, backups, or storage awaiting compaction. This service makes no power-loss durability guarantee.
+The relay and Kvrocks see route and message identifiers, sizes, and timing. The helper's `sync` writes the latest slot when the session list or a title changes, and again when its last write is 30 minutes old, so write timing shows when sessions open, close or change titles and that a helper is syncing; every session list has the same size. Read timing on the slot shows when the phone opens its session list. The protected header's `v` tells the relay whether an envelope is a reply (v1), an editor message (v2 or v3), a phone session message (v4) or a session list (v5), so a relay can delay or drop messages of one kind. The relay discards each client's IP address; the HTTPS proxy receives the IP address of every mailbox and pairing request and can log it. Use private storage for Kvrocks logs and backups. Deletion from the queue does not erase copies in logs, backups, or storage awaiting compaction. This service makes no power-loss durability guarantee.
 
-Pairing slots live in relay memory only: at most 16 slots, 5 messages of up to 4 KiB each per slot, about 320 KiB in total, lost on restart. The relay sees slot IDs, message sizes, timing, client IP addresses, and whether each message was written.
+Pairing slots live in relay memory only: at most 16 slots, 5 messages of up to 4 KiB each per slot, about 320 KiB in total, lost on restart. The relay sees slot IDs, message sizes, timing, and whether each message was written; the HTTPS proxy sees client IP addresses.
 
 ## Nix
 
-The flake pins Nixpkgs to `332be32d7d0c4a8958a51915e145e99171b16107`, including Apache Kvrocks 2.17.0. It defines a default package, a package check, and a development shell for `x86_64-linux` and `aarch64-linux`. The package build runs tests against disposable Kvrocks instances. The package and development shell do not start runtime services; configure a dedicated Kvrocks instance as described above.
+The flake pins Nixpkgs to `332be32d7d0c4a8958a51915e145e99171b16107`, including Apache Kvrocks 2.17.0. It defines a default package, a package check, and a development shell for `x86_64-linux` and `aarch64-linux`. The package build runs tests against disposable Kvrocks instances. The package and development shell do not start runtime services. Without the NixOS module, configure a dedicated Kvrocks instance as described above.
 
 From `relay/` in the messaging repository, run:
 

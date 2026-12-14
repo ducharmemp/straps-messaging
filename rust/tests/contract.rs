@@ -41,6 +41,8 @@ fn cases() -> Vec<(String, bool)> {
         reply_to: Some("a".repeat(32)),
         from: None,
         thread_id: None,
+        seq: None,
+        sent_at: None,
     };
     let envelope = encode(&key, &context, &payload).unwrap();
     let parts: Vec<String> = envelope.split('.').map(String::from).collect();
@@ -143,6 +145,8 @@ fn cases() -> Vec<(String, bool)> {
     let v3_header = header_text.replace("\"v\":1", "\"v\":3");
     let threaded = Payload {
         thread_id: Some("b".repeat(32)),
+        seq: None,
+        sent_at: None,
         ..titled.clone()
     };
     let threaded_json = serde_json::to_vec(&threaded).unwrap();
@@ -202,6 +206,8 @@ fn cases() -> Vec<(String, bool)> {
     ] {
         let bad = Payload {
             thread_id: Some(value),
+            seq: None,
+            sent_at: None,
             ..threaded.clone()
         };
         check(
@@ -291,6 +297,8 @@ fn cases() -> Vec<(String, bool)> {
                 reply_to: None,
                 from: None,
                 thread_id: None,
+                seq: None,
+                sent_at: None,
             })
             .unwrap(),
         ),
@@ -405,6 +413,8 @@ fn cases() -> Vec<(String, bool)> {
                 reply_to: None,
                 from: None,
                 thread_id: None,
+                seq: None,
+                sent_at: None,
             },
         )
         .is_err(),
@@ -414,6 +424,8 @@ fn cases() -> Vec<(String, bool)> {
         reply_to: None,
         from: None,
         thread_id: None,
+        seq: None,
+        sent_at: None,
     };
     check(
         "text_boundary",
@@ -424,6 +436,8 @@ fn cases() -> Vec<(String, bool)> {
         reply_to: None,
         from: None,
         thread_id: None,
+        seq: None,
+        sent_at: None,
     };
     check(
         "conjunctive_limit",
@@ -452,6 +466,7 @@ fn cases() -> Vec<(String, bool)> {
     check("key_hex", key_from_hex(&"07".repeat(32)).unwrap() == key);
     check("key_short", key_from_hex(&"07".repeat(31)).is_err());
     check("key_nonhex", key_from_hex(&"zz".repeat(32)).is_err());
+    checks.extend(session_cases());
     checks
 }
 
@@ -743,4 +758,616 @@ fn pairing_counterfactual_assertions() {
             "wrong failure: {name}"
         );
     }
+}
+
+fn header(version: u64, direction: &str) -> String {
+    format!(
+        r#"{{"alg":"dir","enc":"A256GCM","v":{version},"pair":"{}","route":"{}","mid":"{}","direction":"{direction}"}}"#,
+        "1".repeat(32),
+        "2".repeat(32),
+        "3".repeat(32)
+    )
+}
+
+fn padded(json: &str, size: usize) -> Vec<u8> {
+    let mut bytes = json.as_bytes().to_vec();
+    bytes.resize(size, b' ');
+    bytes
+}
+
+fn session_cases() -> Vec<(String, bool)> {
+    let key = [7; 32];
+    let editor = context();
+    let app = Context {
+        direction: "app-to-editor".into(),
+        ..editor.clone()
+    };
+    let mut checks = vec![];
+    let mut check = |name: &str, valid: bool| checks.push((name.to_string(), valid));
+    let thread = "0123456789abcdef0123456789abcdef";
+    let message = Payload {
+        text: "phone".into(),
+        reply_to: Some("a".repeat(32)),
+        from: None,
+        thread_id: Some(thread.into()),
+        seq: Some(1 << 20),
+        sent_at: Some((1 << 53) - 1),
+    };
+    let wire = encode(&key, &app, &message).unwrap();
+    let protected: serde_json::Value =
+        serde_json::from_slice(&B64.decode(wire.split('.').next().unwrap()).unwrap()).unwrap();
+    check("v4_version", protected["v"] == 4);
+    check(
+        "v4_private_fields",
+        ["thread_id", "seq", "sent_at"]
+            .iter()
+            .all(|f| protected.get(*f).is_none()),
+    );
+    check(
+        "v4_roundtrip",
+        decode(&key, &app, &wire).unwrap() == message,
+    );
+    check(
+        "v4_encode_direction",
+        encode(&key, &editor, &message).is_err(),
+    );
+    let v4 = header(4, "app-to-editor");
+    let rejects_v4 =
+        |json: &str| decode(&key, &app, &seal(v4.as_bytes(), json.as_bytes())).is_err();
+    check(
+        "v4_decode_direction",
+        decode(
+            &key,
+            &editor,
+            &seal(
+                header(4, "editor-to-app").as_bytes(),
+                &serde_json::to_vec(&message).unwrap(),
+            ),
+        )
+        .is_err(),
+    );
+    let t = format!(r#""thread_id":"{thread}""#);
+    check(
+        "v4_accepts_raw",
+        !rejects_v4(&format!(r#"{{"text":"x",{t},"seq":1,"sent_at":0}}"#)),
+    );
+    for (name, body) in [
+        (
+            "seq_null",
+            format!(r#"{{"text":"x",{t},"seq":null,"sent_at":0}}"#),
+        ),
+        (
+            "sent_at_null",
+            format!(r#"{{"text":"x",{t},"seq":1,"sent_at":null}}"#),
+        ),
+        (
+            "seq_zero",
+            format!(r#"{{"text":"x",{t},"seq":0,"sent_at":0}}"#),
+        ),
+        (
+            "seq_above",
+            format!(r#"{{"text":"x",{t},"seq":1048577,"sent_at":0}}"#),
+        ),
+        (
+            "seq_float",
+            format!(r#"{{"text":"x",{t},"seq":1.0,"sent_at":0}}"#),
+        ),
+        (
+            "sent_at_float",
+            format!(r#"{{"text":"x",{t},"seq":1,"sent_at":0.5}}"#),
+        ),
+        (
+            "sent_at_above",
+            format!(r#"{{"text":"x",{t},"seq":1,"sent_at":9007199254740992}}"#),
+        ),
+        (
+            "sent_at_negative_zero",
+            format!(r#"{{"text":"x",{t},"seq":1,"sent_at":-0}}"#),
+        ),
+        (
+            "seq_negative",
+            format!(r#"{{"text":"x",{t},"seq":-1,"sent_at":0}}"#),
+        ),
+        ("missing_seq", format!(r#"{{"text":"x",{t},"sent_at":0}}"#)),
+        ("missing_sent_at", format!(r#"{{"text":"x",{t},"seq":1}}"#)),
+        (
+            "seq_without_thread",
+            r#"{"text":"x","seq":1,"sent_at":0}"#.to_string(),
+        ),
+        (
+            "with_from",
+            format!(r#"{{"text":"x","from":"y",{t},"seq":1,"sent_at":0}}"#),
+        ),
+        (
+            "unknown_member",
+            format!(r#"{{"text":"x",{t},"seq":1,"sent_at":0,"extra":1}}"#),
+        ),
+        (
+            "duplicate_seq",
+            format!(r#"{{"text":"x",{t},"seq":1,"seq":2,"sent_at":0}}"#),
+        ),
+        (
+            "duplicate_sent_at",
+            format!(r#"{{"text":"x",{t},"seq":1,"sent_at":0,"sent_at":1}}"#),
+        ),
+        ("v3_payload", format!(r#"{{"text":"x","from":"y",{t}}}"#)),
+        ("v1_payload", r#"{"text":"x"}"#.to_string()),
+        (
+            "thread_upper",
+            format!(
+                r#"{{"text":"x","thread_id":"{}","seq":1,"sent_at":0}}"#,
+                "A".repeat(32)
+            ),
+        ),
+    ] {
+        check(&format!("v4_rejects_{name}"), rejects_v4(&body));
+    }
+    for (name, bad) in [
+        (
+            "seq_only",
+            Payload {
+                sent_at: None,
+                ..message.clone()
+            },
+        ),
+        (
+            "sent_at_only",
+            Payload {
+                seq: None,
+                ..message.clone()
+            },
+        ),
+        (
+            "with_from",
+            Payload {
+                from: Some("y".into()),
+                ..message.clone()
+            },
+        ),
+        (
+            "no_thread",
+            Payload {
+                thread_id: None,
+                ..message.clone()
+            },
+        ),
+        (
+            "seq_zero",
+            Payload {
+                seq: Some(0),
+                ..message.clone()
+            },
+        ),
+        (
+            "seq_above",
+            Payload {
+                seq: Some((1 << 20) + 1),
+                ..message.clone()
+            },
+        ),
+        (
+            "sent_at_above",
+            Payload {
+                sent_at: Some(1 << 53),
+                ..message.clone()
+            },
+        ),
+    ] {
+        check(
+            &format!("v4_encode_rejects_{name}"),
+            encode(&key, &app, &bad).is_err(),
+        );
+    }
+    let stamp = r#","seq":1,"sent_at":0"#;
+    for (name, version, base) in [
+        ("v1_forbids_seq", 1, r#"{"text":"x""#.to_string()),
+        ("v2_forbids_seq", 2, r#"{"text":"x","from":"y""#.to_string()),
+        (
+            "v3_forbids_seq",
+            3,
+            format!(r#"{{"text":"x","from":"y",{t}"#),
+        ),
+    ] {
+        let direction = if version == 1 {
+            "app-to-editor"
+        } else {
+            "editor-to-app"
+        };
+        let context = if version == 1 { &app } else { &editor };
+        let opens = |body: String| {
+            decode(
+                &key,
+                context,
+                &seal(header(version, direction).as_bytes(), body.as_bytes()),
+            )
+            .is_ok()
+        };
+        check(
+            name,
+            opens(format!("{base}}}")) && !opens(format!("{base}{stamp}}}")),
+        );
+    }
+    let roster = Roster {
+        sent_at: 1_800_000_000_000,
+        sessions: (0..64)
+            .map(|n| RosterSession {
+                thread_id: format!("{n:032x}"),
+                from: "\"".repeat(256),
+            })
+            .collect(),
+    };
+    let wire = encode_roster(&key, &editor, &roster).unwrap();
+    let protected: serde_json::Value =
+        serde_json::from_slice(&B64.decode(wire.split('.').next().unwrap()).unwrap()).unwrap();
+    check(
+        "v5_version",
+        protected["v"] == 5 && protected.get("sessions").is_none(),
+    );
+    check(
+        "v5_roundtrip_full",
+        decode_roster(&key, &editor, &wire).unwrap() == roster,
+    );
+    let empty = Roster {
+        sent_at: 0,
+        sessions: vec![],
+    };
+    let empty_wire = encode_roster(&key, &editor, &empty).unwrap();
+    check(
+        "v5_fixed_size",
+        empty_wire.len() == wire.len()
+            && decode_roster(&key, &editor, &empty_wire).unwrap() == empty,
+    );
+    check(
+        "v5_encode_direction",
+        encode_roster(&key, &app, &empty).is_err(),
+    );
+    check("decode_rejects_v5", decode(&key, &editor, &wire).is_err());
+    let plain = encode(
+        &key,
+        &editor,
+        &Payload {
+            text: "x".into(),
+            reply_to: None,
+            from: None,
+            thread_id: None,
+            seq: None,
+            sent_at: None,
+        },
+    )
+    .unwrap();
+    check(
+        "roster_rejects_v1",
+        decode_roster(&key, &editor, &plain).is_err(),
+    );
+    check(
+        "roster_rejects_v2",
+        decode_roster(
+            &key,
+            &editor,
+            &encode(
+                &key,
+                &editor,
+                &Payload {
+                    text: "x".into(),
+                    reply_to: None,
+                    from: Some("y".into()),
+                    thread_id: None,
+                    seq: None,
+                    sent_at: None,
+                },
+            )
+            .unwrap(),
+        )
+        .is_err(),
+    );
+    check(
+        "roster_rejects_v3",
+        decode_roster(
+            &key,
+            &editor,
+            &encode(
+                &key,
+                &editor,
+                &Payload {
+                    text: "x".into(),
+                    reply_to: None,
+                    from: Some("y".into()),
+                    thread_id: Some(thread.into()),
+                    seq: None,
+                    sent_at: None,
+                },
+            )
+            .unwrap(),
+        )
+        .is_err(),
+    );
+    check(
+        "roster_rejects_v4",
+        decode_roster(&key, &app, &encode(&key, &app, &message).unwrap()).is_err(),
+    );
+    let v5 = header(5, "editor-to-app");
+    let rejects_v5 =
+        |bytes: &[u8]| decode_roster(&key, &editor, &seal(v5.as_bytes(), bytes)).is_err();
+    let s = |id: &str, from: &str| format!(r#"{{"thread_id":"{id}","from":"{from}"}}"#);
+    let roster_json =
+        |sessions: &[String]| format!(r#"{{"sent_at":1,"sessions":[{}]}}"#, sessions.join(","));
+    check(
+        "v5_accepts_raw",
+        !rejects_v5(&padded(&roster_json(&[s(thread, "a")]), ROSTER_SIZE)),
+    );
+    let list_body = padded(&roster_json(&[]), ROSTER_SIZE);
+    check(
+        "roster_rejects_full_size_v1_to_v4",
+        !rejects_v5(&list_body)
+            && [1, 2, 3].iter().all(|v| {
+                decode_roster(
+                    &key,
+                    &editor,
+                    &seal(header(*v, "editor-to-app").as_bytes(), &list_body),
+                )
+                .is_err()
+            })
+            && decode_roster(
+                &key,
+                &app,
+                &seal(header(4, "app-to-editor").as_bytes(), &list_body),
+            )
+            .is_err(),
+    );
+    check(
+        "v5_app_direction_header",
+        decode_roster(
+            &key,
+            &app,
+            &seal(
+                header(5, "app-to-editor").as_bytes(),
+                &padded(&roster_json(&[]), ROSTER_SIZE),
+            ),
+        )
+        .is_err(),
+    );
+    let sixty_five: Vec<String> = (0..65).map(|n| s(&format!("{n:032x}"), "a")).collect();
+    for (name, body) in [
+        ("short_padding", padded(&roster_json(&[]), ROSTER_SIZE - 1)),
+        ("long_padding", padded(&roster_json(&[]), ROSTER_SIZE + 1)),
+        (
+            "newline_padding",
+            padded(&(roster_json(&[]) + "\n"), ROSTER_SIZE),
+        ),
+        (
+            "tab_padding",
+            padded(&(roster_json(&[]) + "\t"), ROSTER_SIZE),
+        ),
+        (
+            "text",
+            padded(r#"{"sent_at":1,"sessions":[],"text":"x"}"#, ROSTER_SIZE),
+        ),
+        (
+            "duplicate_ids",
+            padded(&roster_json(&[s(thread, "a"), s(thread, "b")]), ROSTER_SIZE),
+        ),
+        ("sixty_five", padded(&roster_json(&sixty_five), ROSTER_SIZE)),
+        (
+            "long_title",
+            padded(&roster_json(&[s(thread, &"a".repeat(257))]), ROSTER_SIZE),
+        ),
+        (
+            "empty_title",
+            padded(&roster_json(&[s(thread, "")]), ROSTER_SIZE),
+        ),
+        (
+            "control_title",
+            padded(&roster_json(&[s(thread, "a\\u0001")]), ROSTER_SIZE),
+        ),
+        (
+            "del_title",
+            padded(&roster_json(&[s(thread, "a\u{7f}")]), ROSTER_SIZE),
+        ),
+        (
+            "nonhex_id",
+            padded(&roster_json(&[s(&"x".repeat(32), "a")]), ROSTER_SIZE),
+        ),
+        (
+            "upper_id",
+            padded(&roster_json(&[s(&"A".repeat(32), "a")]), ROSTER_SIZE),
+        ),
+        (
+            "short_id",
+            padded(&roster_json(&[s(&"a".repeat(31), "a")]), ROSTER_SIZE),
+        ),
+        (
+            "session_member",
+            padded(
+                &format!(
+                    r#"{{"sent_at":1,"sessions":[{{"thread_id":"{thread}","from":"a","x":1}}]}}"#
+                ),
+                ROSTER_SIZE,
+            ),
+        ),
+        (
+            "unknown_member",
+            padded(r#"{"sent_at":1,"sessions":[],"x":1}"#, ROSTER_SIZE),
+        ),
+        (
+            "sessions_object",
+            padded(r#"{"sent_at":1,"sessions":{}}"#, ROSTER_SIZE),
+        ),
+        ("sent_at_missing", padded(r#"{"sessions":[]}"#, ROSTER_SIZE)),
+        (
+            "sent_at_null",
+            padded(r#"{"sent_at":null,"sessions":[]}"#, ROSTER_SIZE),
+        ),
+        (
+            "sent_at_float",
+            padded(r#"{"sent_at":1.5,"sessions":[]}"#, ROSTER_SIZE),
+        ),
+        (
+            "sent_at_above",
+            padded(r#"{"sent_at":9007199254740992,"sessions":[]}"#, ROSTER_SIZE),
+        ),
+        (
+            "sent_at_negative_zero",
+            padded(r#"{"sent_at":-0,"sessions":[]}"#, ROSTER_SIZE),
+        ),
+        ("sessions_missing", padded(r#"{"sent_at":1}"#, ROSTER_SIZE)),
+        (
+            "duplicate_sent_at",
+            padded(r#"{"sent_at":1,"sent_at":2,"sessions":[]}"#, ROSTER_SIZE),
+        ),
+        (
+            "duplicate_sessions",
+            padded(r#"{"sent_at":1,"sessions":[],"sessions":[]}"#, ROSTER_SIZE),
+        ),
+        (
+            "duplicate_session_member",
+            padded(
+                &format!(
+                    r#"{{"sent_at":1,"sessions":[{{"thread_id":"{thread}","thread_id":"{thread}","from":"a"}}]}}"#
+                ),
+                ROSTER_SIZE,
+            ),
+        ),
+        (
+            "trailing_json",
+            padded(&(roster_json(&[]) + &roster_json(&[])), ROSTER_SIZE),
+        ),
+        (
+            "leading_padding",
+            [vec![b' '], padded(&roster_json(&[]), ROSTER_SIZE - 1)].concat(),
+        ),
+    ] {
+        check(&format!("v5_rejects_{name}"), rejects_v5(&body));
+    }
+    for (name, bad) in [
+        (
+            "duplicate",
+            vec![
+                RosterSession {
+                    thread_id: thread.into(),
+                    from: "a".into()
+                };
+                2
+            ],
+        ),
+        (
+            "long_title",
+            vec![RosterSession {
+                thread_id: thread.into(),
+                from: "a".repeat(257),
+            }],
+        ),
+        (
+            "empty_title",
+            vec![RosterSession {
+                thread_id: thread.into(),
+                from: String::new(),
+            }],
+        ),
+        (
+            "control_title",
+            vec![RosterSession {
+                thread_id: thread.into(),
+                from: "a\nb".into(),
+            }],
+        ),
+        (
+            "bad_id",
+            vec![RosterSession {
+                thread_id: "A".repeat(32),
+                from: "a".into(),
+            }],
+        ),
+        (
+            "sixty_five",
+            (0..65)
+                .map(|n| RosterSession {
+                    thread_id: format!("{n:032x}"),
+                    from: "a".into(),
+                })
+                .collect(),
+        ),
+    ] {
+        check(
+            &format!("v5_encode_rejects_{name}"),
+            encode_roster(
+                &key,
+                &editor,
+                &Roster {
+                    sent_at: 1,
+                    sessions: bad,
+                },
+            )
+            .is_err(),
+        );
+    }
+    check(
+        "v5_encode_rejects_sent_at",
+        encode_roster(
+            &key,
+            &editor,
+            &Roster {
+                sent_at: 1 << 53,
+                sessions: vec![],
+            },
+        )
+        .is_err(),
+    );
+    let vector: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/known-answer-v4.json")).unwrap();
+    let decoded = decode(
+        &key_from_hex(vector["key"].as_str().unwrap()).unwrap(),
+        &serde_json::from_value(vector["context"].clone()).unwrap(),
+        vector["envelope"].as_str().unwrap(),
+    )
+    .unwrap();
+    check(
+        "v4_vector",
+        serde_json::to_value(decoded).unwrap() == vector["payload"],
+    );
+    let v4_key = vector["key"].clone();
+    let vector: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/known-answer-v5.json")).unwrap();
+    let decoded = decode_roster(
+        &key_from_hex(vector["key"].as_str().unwrap()).unwrap(),
+        &serde_json::from_value(vector["context"].clone()).unwrap(),
+        vector["envelope"].as_str().unwrap(),
+    )
+    .unwrap();
+    check(
+        "v5_vector",
+        serde_json::to_value(decoded).unwrap() == vector["roster"],
+    );
+    let v2: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/known-answer-v2.json")).unwrap();
+    check("v4_vector_shares_key", v4_key == v2["key"]);
+    check("v5_vector_shares_key", vector["key"] == v2["key"]);
+    checks
+}
+
+#[test]
+fn kotlin_v4() {
+    let Some(path) = std::env::var_os("KOTLIN_V4") else {
+        println!("kotlin_v4 skipped: KOTLIN_V4 not set");
+        return;
+    };
+    let vector: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    let envelope = vector["envelope"].as_str().unwrap();
+    let decoded = decode(
+        &key_from_hex(vector["key"].as_str().unwrap()).unwrap(),
+        &serde_json::from_value(vector["context"].clone()).unwrap(),
+        envelope,
+    )
+    .unwrap();
+    let protected: serde_json::Value =
+        serde_json::from_slice(&B64.decode(envelope.split('.').next().unwrap()).unwrap()).unwrap();
+    let valid = protected["v"] == 4 && serde_json::to_value(decoded).unwrap() == vector["payload"];
+    let mutation = std::env::var("STRAPS_COUNTERFACTUAL").unwrap_or_default();
+    assert!(
+        if mutation == "kotlin_v4" {
+            !valid
+        } else {
+            valid
+        },
+        "kotlin_v4"
+    );
 }

@@ -10,7 +10,7 @@ mod store;
 use axum::{
     Router,
     body::{Bytes, to_bytes},
-    extract::{Path, Request, State},
+    extract::{Path, RawQuery, Request, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -23,15 +23,16 @@ use hyper_util::{
     service::TowerToHyperService,
 };
 use std::{
+    collections::HashMap,
     env,
     path::Path as FilePath,
-    sync::Arc,
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use store::{Operation, Outcome, Store};
 use tokio::{
     net::TcpListener,
-    sync::Semaphore,
+    sync::{Notify, Semaphore},
     time::{self, MissedTickBehavior},
 };
 
@@ -39,6 +40,9 @@ const MAX_ENVELOPE: usize = 65_536;
 const MAX_REQUESTS: usize = 32;
 const MAX_PAIRING_REQUESTS: usize = 8;
 const MAX_CONNECTIONS: usize = 128;
+const MAX_WAIT_SECONDS: u8 = 8;
+const MAX_WAITERS: usize = 64;
+const MAX_ROUTE_WAITERS: usize = 8;
 const MESSAGE_ID: &str = "message-id";
 const ACK_TOKEN: &str = "ack-token";
 const SLOT_EXPIRES_IN: &str = "slot-expires-in";
@@ -50,6 +54,62 @@ struct App {
     requests: Arc<Semaphore>,
     pairing_requests: Arc<Semaphore>,
     pairing: Option<pairing::Slots>,
+    waiter_permits: Arc<Semaphore>,
+    route_waiters: Arc<Mutex<HashMap<String, Arc<RouteWaiters>>>>,
+}
+
+struct RouteWaiters {
+    notify: Notify,
+    permits: Semaphore,
+}
+
+impl App {
+    fn new(live: live::Live, store: Store, pairing: Option<pairing::Slots>) -> Self {
+        Self {
+            live,
+            store,
+            requests: Arc::new(Semaphore::new(MAX_REQUESTS)),
+            pairing_requests: Arc::new(Semaphore::new(MAX_PAIRING_REQUESTS)),
+            pairing,
+            waiter_permits: Arc::new(Semaphore::new(MAX_WAITERS)),
+            route_waiters: Arc::default(),
+        }
+    }
+
+    fn waiter_map(&self) -> MutexGuard<'_, HashMap<String, Arc<RouteWaiters>>> {
+        self.route_waiters
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn waiters_for(&self, route: &str) -> Arc<RouteWaiters> {
+        self.waiter_map()
+            .entry(route.to_owned())
+            .or_insert_with(|| {
+                Arc::new(RouteWaiters {
+                    notify: Notify::new(),
+                    permits: Semaphore::new(MAX_ROUTE_WAITERS),
+                })
+            })
+            .clone()
+    }
+
+    async fn submit(&self, route: &str, operation: Operation<'_>) -> Result<Outcome, StatusCode> {
+        let outcome = apply(self, route, operation).await?;
+        if matches!(outcome, Outcome::Created | Outcome::Duplicate)
+            && let Some(waiters) = self.waiter_map().get(route)
+        {
+            waiters.notify.notify_waiters();
+        }
+        Ok(outcome)
+    }
+
+    async fn peek_or_empty(&self, route: &str) -> Result<Outcome, StatusCode> {
+        let Ok(_permit) = self.requests.try_acquire() else {
+            return Ok(Outcome::Empty);
+        };
+        apply(self, route, Operation::Peek).await
+    }
 }
 
 #[tokio::main]
@@ -112,16 +172,14 @@ async fn run() -> Result<(), String> {
         Err(env::VarError::NotPresent) => None,
         Err(_) => return Err("invalid admin origin".into()),
     };
-    let app = App {
-        live,
-        store,
-        requests: Arc::new(Semaphore::new(MAX_REQUESTS)),
-        pairing_requests: Arc::new(Semaphore::new(MAX_PAIRING_REQUESTS)),
-        pairing,
-    };
+    let app = App::new(live, store, pairing);
     tokio::spawn(prune(app.clone()));
     let router = Router::new()
         .route("/v1/mailboxes/{route}", get(peek).delete(ack))
+        .route(
+            "/v1/mailboxes/{route}/latest",
+            put_route(put_latest).get(get_latest),
+        )
         .route("/v1/mailboxes/{route}/{id}", post(put));
     let router = if app.pairing.is_some() {
         router.route(
@@ -258,13 +316,7 @@ async fn slot_put(
     if !pairing::valid_slot(&slot) {
         return Err(StatusCode::NOT_FOUND);
     }
-    if request
-        .headers()
-        .get(header::CONTENT_TYPE)
-        .is_none_or(|value| value != "application/octet-stream")
-    {
-        return Err(StatusCode::UNSUPPORTED_MEDIA_TYPE);
-    }
+    octet_stream(request.headers())?;
     let _permit = app
         .pairing_requests
         .try_acquire()
@@ -334,17 +386,35 @@ async fn put(
     if !is_hex(&id, 32) {
         return Err(StatusCode::BAD_REQUEST);
     }
-    if request
-        .headers()
-        .get(header::CONTENT_TYPE)
-        .is_none_or(|value| value != "application/octet-stream")
-    {
-        return Err(StatusCode::UNSUPPORTED_MEDIA_TYPE);
-    }
+    octet_stream(request.headers())?;
     let _permit = app
         .requests
         .try_acquire()
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let payload = envelope(request).await?;
+    let mut token = [0; 16];
+    getrandom::fill(&mut token).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let token = hex::encode(token);
+    match app
+        .submit(
+            &route,
+            Operation::Put {
+                id: &id,
+                token: &token,
+                payload: &payload,
+            },
+        )
+        .await?
+    {
+        Outcome::Created => Ok(StatusCode::CREATED),
+        Outcome::Duplicate => Ok(StatusCode::NO_CONTENT),
+        Outcome::Conflict => Err(StatusCode::CONFLICT),
+        Outcome::Full => Err(StatusCode::TOO_MANY_REQUESTS),
+        _ => Err(StatusCode::SERVICE_UNAVAILABLE),
+    }
+}
+
+async fn envelope(request: Request) -> Result<Bytes, StatusCode> {
     let payload = time::timeout(
         Duration::from_secs(5),
         to_bytes(request.into_body(), MAX_ENVELOPE),
@@ -363,29 +433,33 @@ async fn put(
     if payload.is_empty() {
         return Err(StatusCode::BAD_REQUEST);
     }
-    let mut token = [0; 16];
-    getrandom::fill(&mut token).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    let token = hex::encode(token);
-    match apply(
-        &app,
-        &route,
-        Operation::Put {
-            id: &id,
-            token: &token,
-            payload: &payload,
-        },
-    )
-    .await?
-    {
-        Outcome::Created => Ok(StatusCode::CREATED),
-        Outcome::Duplicate => Ok(StatusCode::NO_CONTENT),
-        Outcome::Conflict => Err(StatusCode::CONFLICT),
-        Outcome::Full => Err(StatusCode::TOO_MANY_REQUESTS),
-        _ => Err(StatusCode::SERVICE_UNAVAILABLE),
-    }
+    Ok(payload)
 }
 
-async fn peek(
+async fn put_latest(
+    State(app): State<App>,
+    Path(route): Path<String>,
+    request: Request,
+) -> Result<StatusCode, StatusCode> {
+    if !authorized(&app, &route, request.headers(), true) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let id = single_hex_header(request.headers(), MESSAGE_ID)?.to_owned();
+    octet_stream(request.headers())?;
+    let _permit = app
+        .requests
+        .try_acquire()
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let payload = envelope(request).await?;
+    let now = now_ms().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    app.store
+        .put_latest(&route, &id, &payload, now)
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn get_latest(
     State(app): State<App>,
     Path(route): Path<String>,
     headers: HeaderMap,
@@ -397,7 +471,102 @@ async fn peek(
         .requests
         .try_acquire()
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    match apply(&app, &route, Operation::Peek).await? {
+    let now = now_ms().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    match app.store.get_latest(&route, now).await {
+        Ok(Some((id, payload))) => Ok((
+            [
+                (
+                    header::CONTENT_TYPE.as_str(),
+                    "application/octet-stream".to_owned(),
+                ),
+                (MESSAGE_ID, id),
+            ],
+            Bytes::from(payload),
+        )
+            .into_response()),
+        Ok(None) => Ok(StatusCode::NO_CONTENT.into_response()),
+        Err(_) => Err(StatusCode::SERVICE_UNAVAILABLE),
+    }
+}
+
+fn wait_seconds(query: Option<&str>) -> Result<Option<u8>, StatusCode> {
+    let Some(query) = query else {
+        return Ok(None);
+    };
+    match query.strip_prefix("wait=").map(str::as_bytes) {
+        Some([digit @ b'1'..=b'9']) => Some(digit - b'0')
+            .filter(|seconds| *seconds <= MAX_WAIT_SECONDS)
+            .map(Some)
+            .ok_or(StatusCode::BAD_REQUEST),
+        _ => Err(StatusCode::BAD_REQUEST),
+    }
+}
+
+async fn peek(
+    State(app): State<App>,
+    Path(route): Path<String>,
+    RawQuery(query): RawQuery,
+    headers: HeaderMap,
+) -> Result<Response, StatusCode> {
+    if !authorized(&app, &route, &headers, false) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let Some(wait) = wait_seconds(query.as_deref())? else {
+        let _permit = app
+            .requests
+            .try_acquire()
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        return peek_response(apply(&app, &route, Operation::Peek).await?);
+    };
+    let deadline = time::Instant::now() + Duration::from_secs(wait.into());
+    let waiters = app.waiters_for(&route);
+    let _route_permit = waiters
+        .permits
+        .try_acquire()
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let _waiter = app
+        .waiter_permits
+        .try_acquire()
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let notified = waiters.notify.notified();
+    tokio::pin!(notified);
+    notified.as_mut().enable();
+    let outcome = app.peek_or_empty(&route).await?;
+    if outcome != Outcome::Empty || time::Instant::now() >= deadline {
+        return peek_response(outcome);
+    }
+    tokio::select! {
+        _ = &mut notified => {}
+        _ = time::sleep_until(deadline) => {}
+    }
+    peek_response(app.peek_or_empty(&route).await?)
+}
+
+fn octet_stream(headers: &HeaderMap) -> Result<(), StatusCode> {
+    if headers
+        .get(header::CONTENT_TYPE)
+        .is_none_or(|value| value != "application/octet-stream")
+    {
+        return Err(StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    }
+    Ok(())
+}
+
+fn single_hex_header<'a>(headers: &'a HeaderMap, name: &str) -> Result<&'a str, StatusCode> {
+    let mut values = headers.get_all(name).iter();
+    let value = values
+        .next()
+        .and_then(|value| value.to_str().ok())
+        .filter(|value| is_hex(value, 32))
+        .ok_or(StatusCode::BAD_REQUEST)?;
+    if values.next().is_some() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    Ok(value)
+}
+
+fn peek_response(outcome: Outcome) -> Result<Response, StatusCode> {
+    match outcome {
         Outcome::Empty => Ok(StatusCode::NO_CONTENT.into_response()),
         Outcome::Message { id, token, payload } => Ok((
             [
@@ -423,15 +592,7 @@ async fn ack(
     if !authorized(&app, &route, &headers, false) {
         return Err(StatusCode::UNAUTHORIZED);
     }
-    let mut tokens = headers.get_all(ACK_TOKEN).iter();
-    let token = tokens
-        .next()
-        .and_then(|value| value.to_str().ok())
-        .filter(|token| is_hex(token, 32))
-        .ok_or(StatusCode::BAD_REQUEST)?;
-    if tokens.next().is_some() {
-        return Err(StatusCode::BAD_REQUEST);
-    }
+    let token = single_hex_header(&headers, ACK_TOKEN)?;
     let _permit = app
         .requests
         .try_acquire()

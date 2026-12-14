@@ -10,44 +10,11 @@ use std::{
 
 #[test]
 fn process_lock_and_command_contract() {
-    let temp = std::env::temp_dir().join(format!("straps-cli-process-{}", std::process::id()));
-    fs::DirBuilder::new().mode(0o700).create(&temp).unwrap();
-    let bin = env!("CARGO_BIN_EXE_straps-message-client");
-    let state = temp.join("state");
-    let output = Command::new(bin)
-        .arg("--state")
-        .arg(&state)
-        .args(["provision", "https://example.com", "127.0.0.1:8080"])
-        .output()
-        .unwrap();
-    assert!(output.status.success());
+    let (temp, bin, state) = temp_state("process");
+    let pairings = provision(bin, &state, "https://example.com");
     assert!(!state.exists());
-    let provision: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    let mut child = Command::new(bin)
-        .arg("--state")
-        .arg(&state)
-        .arg("init")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(
-            serde_json::to_string(&provision["editor"])
-                .unwrap()
-                .as_bytes(),
-        )
-        .unwrap();
-    assert!(child.wait_with_output().unwrap().status.success());
-    let lock = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .mode(0o600)
-        .open(state.join("lock"))
-        .unwrap();
+    init(bin, &state, &pairings["editor"]);
+    let lock = state_lock(&state);
     lock.lock_exclusive().unwrap();
     let mut inbox = Command::new(bin)
         .arg("--state")
@@ -73,7 +40,13 @@ fn process_lock_and_command_contract() {
         .unwrap();
     assert!(output.status.success());
     assert_eq!(output.stdout, b"[]\n");
-    for args in [["inbox", "-1"], ["receive", "0"], ["retry", "0"]] {
+    for args in [
+        ["inbox", "-1"],
+        ["receive", "0"],
+        ["retry", "0"],
+        ["sync", "0"],
+        ["wait", "8"],
+    ] {
         let output = Command::new(bin)
             .arg("--state")
             .arg(&state)
@@ -105,3 +78,139 @@ fn process_lock_and_command_contract() {
 }
 
 use std::os::unix::fs::DirBuilderExt;
+
+#[cfg(target_os = "linux")]
+fn poll_until<T>(deadline: std::time::Instant, mut ready: impl FnMut() -> Option<T>) -> Option<T> {
+    loop {
+        if let Some(value) = ready() {
+            return Some(value);
+        }
+        if std::time::Instant::now() >= deadline {
+            return None;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn blocked_in_flock(pid: u32) -> Option<()> {
+    let pid = format!(" {pid} ");
+    let locks = fs::read_to_string("/proc/locks").expect("read /proc/locks");
+    locks
+        .lines()
+        .any(|line| line.contains("->") && line.contains("FLOCK") && line.contains(&pid))
+        .then_some(())
+}
+
+fn temp_state(tag: &str) -> (std::path::PathBuf, &'static str, std::path::PathBuf) {
+    let temp = std::env::temp_dir().join(format!("straps-cli-{tag}-{}", std::process::id()));
+    fs::DirBuilder::new().mode(0o700).create(&temp).unwrap();
+    let state = temp.join("state");
+    (temp, env!("CARGO_BIN_EXE_straps-message-client"), state)
+}
+
+fn provision(bin: &str, state: &std::path::Path, origin: &str) -> serde_json::Value {
+    let output = Command::new(bin)
+        .arg("--state")
+        .arg(state)
+        .args(["provision", origin, "127.0.0.1:8080"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+fn init(bin: &str, state: &std::path::Path, pairing: &serde_json::Value) {
+    let mut child = Command::new(bin)
+        .arg("--state")
+        .arg(state)
+        .arg("init")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(serde_json::to_string(pairing).unwrap().as_bytes())
+        .unwrap();
+    assert!(child.wait_with_output().unwrap().status.success());
+}
+
+fn state_lock(state: &std::path::Path) -> fs::File {
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .open(state.join("lock"))
+        .unwrap()
+}
+
+#[test]
+fn wait_refuses_uninitialized_state() {
+    let (temp, bin, state) = temp_state("wait-uninitialized");
+    let output = Command::new(bin)
+        .arg("--state")
+        .arg(&state)
+        .arg("wait")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("No such file or directory"));
+    fs::remove_dir_all(temp).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn wait_releases_state_lock_while_waiting() {
+    let (temp, bin, state) = temp_state("wait-lock");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let origin = format!("https://127.0.0.1:{port}");
+    init(bin, &state, &provision(bin, &state, &origin)["editor"]);
+    let lock = state_lock(&state);
+    lock.lock_exclusive().unwrap();
+    let mut child = Command::new(bin)
+        .arg("--state")
+        .arg(&state)
+        .arg("wait")
+        .env_remove("SSL_CERT_FILE")
+        .env_remove("HTTPS_PROXY")
+        .env_remove("https_proxy")
+        .env_remove("HTTP_PROXY")
+        .env_remove("http_proxy")
+        .env_remove("ALL_PROXY")
+        .env_remove("all_proxy")
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let waiting = poll_until(std::time::Instant::now() + Duration::from_secs(10), || {
+        blocked_in_flock(child.id())
+    })
+    .is_some();
+    let early = listener.accept().ok().map(|(connection, _)| connection);
+    let blocked = waiting && early.is_none();
+    lock.unlock().unwrap();
+    let connection = early.or_else(|| {
+        poll_until(std::time::Instant::now() + Duration::from_secs(10), || {
+            listener.accept().ok().map(|(connection, _)| connection)
+        })
+    });
+    let unlocked = lock.try_lock_exclusive().is_ok();
+    let running = child.try_wait().unwrap().is_none();
+    let _ = child.kill();
+    let stderr = String::from_utf8_lossy(&child.wait_with_output().unwrap().stderr).into_owned();
+    fs::remove_dir_all(temp).unwrap();
+    assert!(connection.is_some(), "wait never connected: {stderr}");
+    assert!(blocked, "{stderr}");
+    assert!(unlocked, "{stderr}");
+    assert!(running, "{stderr}");
+}

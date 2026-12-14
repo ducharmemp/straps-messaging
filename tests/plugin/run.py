@@ -13,7 +13,7 @@ def run(script, invert=None):
         return subprocess.run(command, env=env, capture_output=True, text=True, timeout=60)
 
 
-for name in ('test.lua', 'agent_messages.lua'):
+for name in ('test.lua', 'agent_messages.lua', 'inbound_sessions.lua'):
     script = pathlib.Path(__file__).resolve().with_name(name)
     result = run(script)
     print(name, result.stdout + result.stderr, end='', flush=True)

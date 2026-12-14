@@ -1,13 +1,78 @@
 #!/usr/bin/env python3
+import fcntl
 import json
+import os
 import pathlib
 import sys
 import time
 
 state = pathlib.Path(sys.argv[2])
 command = sys.argv[3]
+
+
+def record(number, text=None):
+    return {'id': f'{number:032x}', 'text': f'message {number}' if text is None else text}
+
+
+pages = {
+    'one': [record(1)],
+    'page': [record(3), record(2), record(1)],
+    'empty': [],
+    'invalid-head': [{'id': f'{9:032x}', 'text': {}}, record(3)],
+    'sixteen': [record(number) for number in range(20, 4, -1)],
+    'five': [record(number) for number in range(5, 0, -1)],
+    'fifteen': [record(number) for number in range(15, 0, -1)],
+    'number-first': [5, record(2), record(1)],
+}
+
+sequence = state / f'{command}-sequence'
 with (state / 'calls').open('a') as log:
-    log.write(json.dumps({'argv': sys.argv[1:], 'stdin': sys.stdin.read()}) + '\n')
+    fcntl.flock(log, fcntl.LOCK_EX)
+    entry = None
+    if sequence.exists():
+        entries = [item for item in sequence.read_text().strip().split(',') if item]
+        entry = entries[0] if entries else 'block'
+        sequence.write_text(','.join(entries[1:]))
+    elif command == 'wait':
+        entry = 'block'
+    log.write(json.dumps({'argv': sys.argv[1:], 'stdin': sys.stdin.read(), 'pid': os.getpid()}) + '\n')
+    log.flush()
+def wait_for_release():
+    release = state / 'release'
+    while not release.exists():
+        time.sleep(0.01)
+    release.unlink()
+
+
+if entry is not None:
+    if entry == 'block':
+        time.sleep(30)
+    elif entry == 'hold':
+        wait_for_release()
+        print(json.dumps({'status': 'ready'}))
+    elif entry == 'held-page':
+        wait_for_release()
+        print(json.dumps(pages['page']))
+    elif entry == 'ready':
+        print(json.dumps({'status': 'ready'}))
+    elif entry == 'slow':
+        time.sleep(1.5)
+        print(json.dumps({'status': 'empty'}))
+    elif entry == 'fast':
+        print(json.dumps({'status': 'empty'}))
+    elif entry == 'garbage':
+        print(json.dumps({'status': 'later'}))
+    elif entry == 'scalar':
+        print(json.dumps(5))
+    elif entry == 'error':
+        sys.stderr.write('fake failure')
+        sys.exit(7)
+    elif entry == 'unknown':
+        sys.stderr.write('straps-message-client: unknown command')
+        sys.exit(1)
+    else:
+        print(json.dumps(pages[entry]))
+    sys.exit(0)
 mode = (state / 'mode').read_text().strip()
 if mode == 'large':
     sys.stdout.write('x' * (1024 * 1024 + 1))
@@ -20,9 +85,6 @@ elif mode == 'timeout' and command == 'receive':
     (state / 'saved').write_text('saved before timeout')
     time.sleep(30)
 elif command in ('receive', 'inbox'):
-    def record(number, text):
-        return {'id': f'{number:032x}', 'text': text}
-
     if mode == 'mixed':
         print(json.dumps([
             record(1, ''),

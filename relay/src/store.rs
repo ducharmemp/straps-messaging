@@ -7,6 +7,9 @@ const BACKEND_TIMEOUT: Duration = Duration::from_secs(2);
 const TTL_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 const REGISTRY_KEY: &str = "straps-relay:v1:registry";
 const QUEUE_PREFIX: &str = "straps-relay:v1:queue:";
+const LATEST_PREFIX: &str = "straps-relay:v1:latest:";
+const STAMP_LEN: usize = 20;
+const LATEST_HEADER: usize = STAMP_LEN + 32;
 const QUEUE_SCRIPT: &str = include_str!("queue.lua");
 const REGISTER_SCRIPT: &str = r#"
 local key = KEYS[1]
@@ -240,6 +243,40 @@ impl Store {
         decode(reply)
     }
 
+    pub async fn put_latest(
+        &self,
+        route: &str,
+        id: &str,
+        payload: &[u8],
+        now_ms: u64,
+    ) -> Result<(), RedisError> {
+        let deadline = now_ms.checked_add(TTL_MS).ok_or_else(|| {
+            RedisError::from((ErrorKind::ClientError, "relay deadline exceeds u64"))
+        })?;
+        let mut value = format!("{deadline:0width$}{id}", width = STAMP_LEN).into_bytes();
+        value.extend_from_slice(payload);
+        let mut command = redis::cmd("SET");
+        command
+            .arg(format!("{LATEST_PREFIX}{route}"))
+            .arg(value)
+            .arg("PX")
+            .arg(TTL_MS);
+        self.query::<()>(&command).await
+    }
+
+    pub async fn get_latest(
+        &self,
+        route: &str,
+        now_ms: u64,
+    ) -> Result<Option<(String, Vec<u8>)>, RedisError> {
+        let mut command = redis::cmd("GET");
+        command.arg(format!("{LATEST_PREFIX}{route}"));
+        let Some(value) = self.query::<Option<Vec<u8>>>(&command).await? else {
+            return Ok(None);
+        };
+        decode_latest(value, now_ms)
+    }
+
     async fn query<T: FromRedisValue>(&self, command: &redis::Cmd) -> Result<T, RedisError> {
         let mut connection = self.connection.clone();
         timeout(BACKEND_TIMEOUT, command.query_async(&mut connection))
@@ -279,6 +316,30 @@ fn decode(reply: Vec<Vec<u8>>) -> Result<Outcome, RedisError> {
         return Err(invalid_reply());
     }
     Ok(outcome)
+}
+
+pub(crate) fn decode_latest(
+    mut value: Vec<u8>,
+    now_ms: u64,
+) -> Result<Option<(String, Vec<u8>)>, RedisError> {
+    if value.len() <= LATEST_HEADER || value.len() - LATEST_HEADER > crate::MAX_ENVELOPE {
+        return Err(invalid_reply());
+    }
+    let stamp = std::str::from_utf8(&value[..STAMP_LEN]).map_err(|_| invalid_reply())?;
+    let id = std::str::from_utf8(&value[STAMP_LEN..LATEST_HEADER]).map_err(|_| invalid_reply())?;
+    if !stamp.bytes().all(|byte| byte.is_ascii_digit())
+        || !id
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err(invalid_reply());
+    }
+    let deadline: u64 = stamp.parse().map_err(|_| invalid_reply())?;
+    if deadline <= now_ms {
+        return Ok(None);
+    }
+    let id = id.to_owned();
+    Ok(Some((id, value.split_off(LATEST_HEADER))))
 }
 
 fn invalid_reply() -> RedisError {

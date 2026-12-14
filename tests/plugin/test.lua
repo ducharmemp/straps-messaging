@@ -12,8 +12,11 @@ vim.fn.mkdir(state, 'p')
 local function mode(value) vim.fn.writefile({ value }, state .. '/mode') end
 mode('normal')
 local helper = root .. '/tests/plugin/fake-helper'
-local notifications = {}
-vim.notify = function(text) notifications[#notifications + 1] = text end
+local notifications, levels = {}, {}
+vim.notify = function(text, level)
+  notifications[#notifications + 1] = text
+  levels[#notifications] = level
+end
 local choice = 'Cancel'
 local prompt
 vim.ui.select = function(_, opts, cb) prompt = opts.prompt; cb(choice) end
@@ -41,6 +44,7 @@ check(refused({ helper = 'a\0b', state = state }, 'helper must be'), 'helper nam
 check(refused({ helper = '/a\0b', state = state }, 'helper must be'), 'absolute helper with NUL rejected')
 check(refused({ helper = 42, state = state }, 'helper must be'), 'non-string helper rejected')
 check(refused({ helper = helper, state = 'relative' }, 'state must be'), 'relative state rejected')
+check(refused({ helper = helper, state = state, watch = 'yes' }, 'watch must be boolean'), 'non-boolean watch rejected')
 local system = vim.system
 local spawned
 vim.system = function(argv) spawned = argv; error('intercepted') end
@@ -172,7 +176,7 @@ lines = received('MessengerReceive', function()
 end)
 vim.system = system
 messenger.setup({ helper = helper, state = state })
-check(timeouts.receive >= 65000 and timeouts.inbox == 10000, 'receive timeout allows multiple 15-second requests')
+check(timeouts.receive == 65000 and timeouts.inbox == 65000, 'receive and inbox use the helper timeout')
 check(notifications[#notifications]:find('Receive timed out', 1, true) ~= nil, 'receive timeout reported')
 check(lines[3] == 'saved before timeout', 'saved inbox shown after timeout')
 local recovery_calls = calls()
@@ -198,6 +202,331 @@ definition.identity = 43
 check(not pcall(messenger.setup, { helper = helper, state = state, agent_drafts = true }), 'tool collision refused')
 messenger.setup({ helper = helper, state = state, agent_drafts = false })
 check(not pcall(messenger.agent_draft, { text = 'disabled again' }), 'existing tool disabled on reconfiguration')
+mode('normal')
+vim.fn.delete(state .. '/calls')
+local function commands()
+  local result = {}
+  for _, entry in ipairs(calls()) do result[#result + 1] = entry.argv[3] end
+  return result
+end
+local function pids_of(name)
+  local result = {}
+  for _, entry in ipairs(calls()) do if entry.argv[3] == name then result[#result + 1] = entry.pid end end
+  return result
+end
+local function calls_of(name) return #pids_of(name) end
+local function alive(pid) return vim.uv.kill(pid, 0) == 0 end
+local function unwatch()
+  messenger.setup({ helper = helper, state = state, watch = false })
+  for _, name in ipairs({ 'wait', 'receive', 'inbox' }) do vim.fn.delete(state .. '/' .. name .. '-sequence') end
+  vim.fn.delete(state .. '/release')
+  vim.wait(100)
+  vim.fn.delete(state .. '/calls')
+end
+system = vim.system
+timeouts = {}
+vim.system = function(argv, opts, on_exit)
+  timeouts[argv[4]] = opts.timeout
+  return system(argv, opts, on_exit)
+end
+vim.cmd('MessengerDraft x')
+choice = 'Send'
+done('MessengerSend')
+choice = 'Retry'
+done('MessengerRetry')
+choice = 'Cancel'
+messenger.setup({ helper = helper, state = state, watch = true })
+wait_for(function() return calls_of('wait') == 1 end)
+unwatch()
+vim.system = system
+check(timeouts.send == 65000 and timeouts.retry == 65000 and timeouts.wait == 65000, 'send, retry and wait timeouts allow a held state lock')
+messenger._timing.retry_ms, messenger._timing.fast_ms = 50, 1000
+local function sequence(name, entries) vim.fn.writefile({ table.concat(entries, ',') }, state .. '/' .. name .. '-sequence') end
+local first_note
+local function watching(waits, receives, inboxes)
+  sequence('wait', waits)
+  sequence('receive', receives or {})
+  sequence('inbox', inboxes or { 'one' })
+  vim.fn.delete(state .. '/calls')
+  first_note = #notifications + 1
+  messenger.setup({ helper = helper, state = state, watch = true })
+end
+local function since() return vim.list_slice(notifications, first_note) end
+local function arrivals()
+  local result = {}
+  for _, text in ipairs(since()) do if text:find('new message(s)', 1, true) then result[#result + 1] = text end end
+  return result
+end
+local function report()
+  done('MessengerWatch')
+  return notifications[#notifications]
+end
+local windows = #vim.api.nvim_list_wins()
+watching({ 'ready' }, { 'page' })
+wait_for(function() return calls_of('wait') == 2 end)
+check(vim.deep_equal(vim.list_slice(commands(), 1, 4), { 'inbox', 'wait', 'receive', 'wait' }), 'watch runs inbox, wait, receive, then waits again')
+check(#since() == 1 and since()[1] == '2 new message(s). Run :MessengerInbox' and levels[first_note] == vim.log.levels.INFO,
+  'one INFO notification counts messages newer than the newest seen')
+check(#vim.api.nvim_list_wins() == windows, 'watch opens no window')
+unwatch()
+watching({ 'ready', 'ready' }, { 'page', 'page' })
+wait_for(function() return calls_of('wait') == 3 end)
+check(#arrivals() == 1, 'an unchanged page after a second ready is not reported again')
+unwatch()
+watching({ 'ready' }, { 'empty' })
+wait_for(function() return calls_of('wait') == 2 end)
+check(#arrivals() == 0, 'an empty page after a ready reports no messages')
+unwatch()
+messenger._timing.retry_ms = 600
+watching({ 'ready', 'ready' }, { 'page', 'page' })
+wait_for(function() return calls_of('receive') == 2 end)
+vim.wait(300)
+local throttled = calls_of('wait') == 2
+wait_for(function() return calls_of('wait') == 3 end)
+check(throttled, 'a ready wait whose receive takes nothing waits retry_ms before the next wait')
+unwatch()
+messenger._timing.retry_ms = 50
+watching({ 'fast', 'fast', 'ready', 'fast' }, { 'page' })
+wait_for(function() return calls_of('wait') == 5 end)
+check(report() == 'Watch running' and #arrivals() == 1, 'a ready wait resets the fast empty count')
+unwatch()
+watching({ 'ready' }, { 'held-page' })
+wait_for(function() return calls_of('receive') == 1 end)
+sequence('inbox', { 'one' })
+sequence('wait', {})
+messenger.setup({ helper = helper, state = state, watch = true })
+wait_for(function() return calls_of('wait') == 2 end)
+vim.fn.writefile({}, state .. '/release')
+vim.wait(500)
+check(calls_of('wait') == 2 and #arrivals() == 0, 'a receive from a previous watch starts no wait and reports nothing')
+unwatch()
+local function retrying() return vim.tbl_contains(vim.tbl_map(function(text) return text:find('Watch retrying', 1, true) ~= nil end, since()), true) end
+watching({ 'error', 'error', 'ready', 'error' }, { 'page' })
+wait_for(function() return calls_of('wait') == 5 end)
+check(not retrying(), 'a successful receive resets the error count')
+unwatch()
+watching({ 'error' }, {}, { 'error', 'error', 'one' })
+wait_for(function() return calls_of('wait') == 2 end)
+check(not retrying(), 'a successful inbox resets the error count')
+unwatch()
+watching({}, {}, { 'error', 'error', 'block' })
+wait_for(function() return calls_of('inbox') == 3 end)
+sequence('inbox', { 'error', 'one' })
+sequence('wait', {})
+messenger.setup({ helper = helper, state = state, watch = true })
+wait_for(function() return calls_of('wait') == 1 end)
+check(not retrying(), 'setup resets the error count')
+unwatch()
+messenger._timing.retry_ms = 600
+watching({ 'fast' })
+wait_for(function() return calls_of('wait') == 1 end)
+vim.wait(200)
+sequence('inbox', { 'one' })
+sequence('wait', {})
+messenger.setup({ helper = helper, state = state, watch = true })
+wait_for(function() return calls_of('wait') == 2 end)
+vim.wait(800)
+check(calls_of('wait') == 2, 'a retry scheduled by a previous watch starts nothing')
+unwatch()
+watching({ 'ready' }, { 'page' })
+wait_for(function() return calls_of('receive') == 1 end)
+vim.wait(300)
+check(calls_of('wait') == 2, 'watch waits again at once after reporting an arrival')
+unwatch()
+watching({ 'ready' }, { 'empty' })
+wait_for(function() return calls_of('wait') == 1 end)
+vim.wait(300)
+check(calls_of('receive') == 1, 'a ready wait starts receive at once')
+unwatch()
+watching({ 'slow' })
+wait_for(function() return calls_of('wait') == 1 end)
+vim.wait(1950)
+check(calls_of('wait') == 2, 'a slow empty wait starts the next wait at once')
+unwatch()
+watching({}, {}, { 'error', 'one' })
+wait_for(function() return calls_of('inbox') == 1 end)
+vim.wait(300)
+check(calls_of('inbox') == 1, 'an error waits retry_ms before the retry')
+unwatch()
+messenger._timing.retry_ms = 50
+watching({}, {}, { 'block' })
+wait_for(function() return calls_of('inbox') == 1 end)
+local inbox_pid = pids_of('inbox')[1]
+unwatch()
+vim.wait(200)
+check(not alive(inbox_pid), 'setup kills a running watch inbox')
+local function held(inboxes, receives, action)
+  watching({ 'hold' }, receives, inboxes)
+  wait_for(function() return calls_of('wait') == 1 end)
+  action()
+  vim.fn.writefile({}, state .. '/release')
+  wait_for(function() return calls_of('wait') == 2 end)
+  local result = arrivals()
+  unwatch()
+  return result
+end
+check(#held({ 'one', 'page' }, { 'page' }, function() received('MessengerInbox') end) == 0, 'first inbox page marks messages seen')
+check(#held({ 'one', 'page' }, { 'page' }, function() received('MessengerInbox 0') end) == 0, 'inbox offset 0 marks messages seen')
+check(#held({ 'one', 'page' }, { 'page' }, function() received('MessengerInbox 00') end) == 0, 'inbox offset 00 marks messages seen')
+local older = held({ 'one', 'page' }, { 'page' }, function() received('MessengerInbox 16') end)
+check(#older == 1 and older[1]:find('2 new', 1, true), 'a later inbox page leaves the newest seen message unchanged')
+check(#held({ 'one' }, { 'page', 'page' }, function() received('MessengerReceive') end) == 0, 'MessengerReceive marks messages seen')
+check(#held({ 'one' }, { 'invalid-head', 'invalid-head' }, function() received('MessengerReceive') end) == 0,
+  'the raw page head counts as seen before invalid records are filtered')
+local function unseen(receive, inboxes)
+  watching({ 'ready' }, { receive }, inboxes or { 'empty' })
+  wait_for(function() return calls_of('wait') == 2 end)
+  local result = arrivals()
+  unwatch()
+  return result
+end
+local full = unseen('sixteen')
+check(#full == 1 and full[1]:find('16+ new', 1, true), 'a full page with no newest seen message reports 16+')
+local five = unseen('five')
+check(#five == 1 and five[1]:find('5 new', 1, true), 'a short page with no newest seen message reports its length')
+local fifteen = unseen('fifteen')
+check(#fifteen == 1 and fifteen[1]:find('15 new', 1, true), 'a page one short of full with no newest seen message reports its length')
+local overflow = unseen('sixteen', { 'one' })
+check(#overflow == 1 and overflow[1]:find('16+ new', 1, true), 'a full page that no longer holds the newest seen message reports 16+')
+local gone = unseen('five', { 'fifteen' })
+check(#gone == 1 and gone[1]:find('5 new', 1, true), 'a short page that no longer holds the newest seen message reports its length')
+local mixed = unseen('number-first', { 'one' })
+check(#mixed == 1 and mixed[1]:find('2 new', 1, true), 'a page element that is not a record counts as new without stopping watch')
+local three = unseen('page')
+check(#three == 1 and three[1]:find('3 new', 1, true), 'an empty first inbox counts every received message')
+watching({}, {}, { 'error', 'one' })
+wait_for(function() return calls_of('wait') == 1 end)
+check(vim.deep_equal(vim.list_slice(commands(), 1, 3), { 'inbox', 'inbox', 'wait' }), 'inbox failure is retried before any wait')
+unwatch()
+watching({}, {}, { 'garbage', 'one' })
+wait_for(function() return calls_of('wait') == 1 end)
+check(vim.deep_equal(vim.list_slice(commands(), 1, 3), { 'inbox', 'inbox', 'wait' }), 'an inbox result that is not a list is retried before any wait')
+unwatch()
+watching({ 'ready' }, { 'garbage', 'garbage', 'garbage' })
+wait_for(function() return #since() == 1 end)
+check(since()[1] == 'Watch retrying after errors: Invalid helper message array', 'a receive result that is not a list counts as an error')
+check(calls_of('wait') == 1 and calls_of('receive') == 3, 'a receive result that is not a list retries receive')
+unwatch()
+watching({ 'ready', 'block' }, { 'error', 'one' }, { 'empty' })
+wait_for(function() return #arrivals() == 1 and calls_of('wait') == 2 end)
+check(arrivals()[1] == '1 new message(s). Run :MessengerInbox' and vim.deep_equal(vim.list_slice(commands(), 1, 5), { 'inbox', 'wait', 'receive', 'receive', 'wait' }),
+  'a failed receive is retried before the next wait, so messages it saved are announced')
+unwatch()
+watching({ 'fast', 'fast', 'fast' })
+wait_for(function() return #since() == 1 end)
+vim.wait(500)
+check(calls_of('wait') == 3 and #since() == 1, 'three fast empty waits stop watch with one notification')
+check(report() == 'Watch stopped (relay or helper does not support waiting)', 'MessengerWatch reports the unsupported stop')
+unwatch()
+watching({ 'fast', 'fast', 'slow', 'fast', 'fast' })
+wait_for(function() return calls_of('wait') == 6 end)
+check(#since() == 0, 'a slow empty resets the fast empty count')
+check(report() == 'Watch running', 'MessengerWatch reports a running watch')
+unwatch()
+watching({ 'unknown' })
+wait_for(function() return #since() == 1 end)
+vim.wait(500)
+check(calls_of('wait') == 1 and since()[1] == 'Watch stopped (helper ' .. helper .. ' does not support waiting)',
+  'an old helper stops watch after one wait with a notification naming the helper')
+check(report() == 'Watch stopped (relay or helper does not support waiting)', 'MessengerWatch reports the old helper stop')
+unwatch()
+check(report() == 'Watch off', 'MessengerWatch reports watch off after setup without watch')
+watching({ 'fast', 'fast', 'error', 'fast', 'fast' })
+wait_for(function() return calls_of('wait') == 6 end)
+check(#since() == 0 and report() == 'Watch running', 'an error resets the fast empty count')
+unwatch()
+messenger._timing.backoff_ms = 10000
+watching({ 'error', 'error', 'fast', 'error' })
+wait_for(function() return #since() == 1 end)
+check(calls_of('wait') == 4 and since()[1]:find('Watch retrying after errors', 1, true), 'a fast empty wait keeps the error count')
+unwatch()
+watching({ 'garbage', 'garbage', 'garbage' })
+wait_for(function() return #since() == 1 end)
+vim.wait(500)
+check(calls_of('wait') == 3 and since()[1]:find('Watch retrying after errors: Invalid wait result', 1, true),
+  'a wait result with an unknown status counts as an error')
+unwatch()
+watching({ 'scalar', 'scalar', 'scalar' })
+wait_for(function() return #since() == 1 end)
+vim.wait(500)
+check(calls_of('wait') == 3 and since()[1]:find('Watch retrying after errors: Invalid wait result', 1, true),
+  'a wait result that is not an object counts as an error')
+unwatch()
+messenger._timing.backoff_ms = 50
+watching({ 'error', 'error', 'error', 'error', 'slow' })
+wait_for(function() return calls_of('wait') == 6 end)
+check(#since() == 1 and report() == 'Watch running', 'the retrying notice fires once and a slow empty returns watch to running')
+unwatch()
+messenger._timing.backoff_ms = 10000
+watching({ 'error', 'error', 'error' })
+wait_for(function() return #since() == 1 end)
+vim.wait(500)
+check(calls_of('wait') == 3 and #since() == 1 and since()[1]:find('Watch retrying after errors', 1, true),
+  'the third consecutive error notifies once and backs off')
+check(report() == 'Watch retrying after errors', 'MessengerWatch reports the retrying state')
+unwatch()
+watching({ 'ready' }, { 'error', 'error', 'error', 'error', 'error', 'error' })
+wait_for(function() return #since() == 1 end)
+vim.wait(500)
+check(calls_of('wait') == 1 and calls_of('receive') == 3 and #since() == 1, 'a stuck head that fails every receive backs off')
+unwatch()
+watching({ 'fast', 'fast' })
+wait_for(function() return calls_of('wait') == 3 end)
+local stale = pids_of('wait')[3]
+sequence('wait', { 'fast' })
+sequence('inbox', { 'one' })
+messenger.setup({ helper = helper, state = state, watch = true })
+wait_for(function() return calls_of('wait') == 5 end)
+wait_for(function() return not alive(stale) end)
+check(#since() == 0 and alive(pids_of('wait')[5]) and report() == 'Watch running', 'setup restarts watch with one live wait and reset counts')
+check(#vim.api.nvim_get_autocmds({ event = 'VimLeavePre', group = 'straps_messenger.watch' }) == 1, 'repeated setup keeps one exit handler')
+vim.api.nvim_exec_autocmds('VimLeavePre', {})
+local live = pids_of('wait')[5]
+check(vim.wait(5000, function() return not alive(live) end, 10), 'leaving Neovim kills the running wait')
+unwatch()
+watching({ 'ready' }, {})
+wait_for(function() return calls_of('receive') == 1 end)
+local receiving = pids_of('receive')[1]
+messenger.setup({ helper = helper, state = state, watch = false })
+vim.wait(200)
+check(alive(receiving), 'setup leaves a running watch receive alive')
+vim.uv.kill(receiving, 9)
+unwatch()
+sequence('inbox', { 'page', 'one' })
+sequence('wait', { 'hold' })
+sequence('receive', { 'page' })
+first_note = #notifications + 1
+local stashed
+vim.system = function(argv, opts, on_exit)
+  return system(argv, opts, function(result) stashed = function() on_exit(result) end end)
+end
+vim.cmd('MessengerInbox')
+wait_for(function() return stashed end)
+vim.system = system
+messenger.setup({ helper = helper, state = state, watch = true })
+wait_for(function() return calls_of('wait') == 1 end)
+local before_late = vim.api.nvim_get_current_buf()
+stashed()
+wait_for(function() return vim.api.nvim_get_current_buf() ~= before_late end)
+vim.cmd.close()
+vim.fn.writefile({}, state .. '/release')
+wait_for(function() return calls_of('wait') == 2 end)
+check(#arrivals() == 1 and arrivals()[1]:find('2 new', 1, true), 'an inbox result from a previous setup leaves the newest seen message unchanged')
+unwatch()
+mode('timeout')
+local killed
+vim.system = function(argv, opts, on_exit)
+  killed = system(argv, opts, on_exit)
+  return killed
+end
+local before_kill = #notifications
+vim.cmd('MessengerReceive')
+vim.system = system
+wait_for(function() return calls_of('receive') == 1 end)
+killed:kill(9)
+wait_for(function() return #notifications > before_kill end)
+check(notifications[#notifications] == 'Helper stopped by signal 9', 'a killed helper reports its signal')
+mode('normal')
 vim.fn.delete(state, 'rf')
 print('MESSENGER_ASSERTIONS=' .. count)
 vim.cmd('qa!')

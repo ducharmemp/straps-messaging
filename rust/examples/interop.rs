@@ -1,9 +1,9 @@
 use serde::Deserialize;
 use std::io::{self, Read};
 use straps_message_client::{
-    Context, Payload, decode,
+    Context, Payload, Roster, decode, decode_roster,
     document::origin,
-    encode, key_from_hex,
+    encode, encode_roster, key_from_hex,
     pairing::{AppRun, AppSecrets, HttpSlots, SAS_MODULUS, Timing, app_session, decode_code},
     test_support::vector::known_answer,
 };
@@ -14,6 +14,14 @@ struct EncodeRequest {
     key: String,
     context: Context,
     payload: Payload,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EncodeRosterRequest {
+    key: String,
+    context: Context,
+    roster: Roster,
 }
 
 #[derive(Deserialize)]
@@ -66,8 +74,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             return Ok(());
         }
         (Some("pair-respond"), 4) => return respond(&args[2], &args[3]),
-        (Some("encode" | "decode"), 2) => (),
-        _ => return Err("expected encode, decode, pair-vector or pair-respond ORIGIN CODE".into()),
+        (Some("encode" | "decode" | "encode-roster" | "decode-roster"), 2) => (),
+        _ => {
+            return Err(
+                "expected encode, decode, encode-roster, decode-roster, pair-vector or pair-respond ORIGIN CODE"
+                    .into(),
+            );
+        }
     }
     let input = request()?;
     match args[1].as_str() {
@@ -87,6 +100,28 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             println!(
                 "{}",
                 serde_json::to_string(&decode(
+                    &key_from_hex(&request.key)?,
+                    &request.context,
+                    &request.envelope
+                )?)?
+            );
+        }
+        "encode-roster" => {
+            let request: EncodeRosterRequest = serde_json::from_str(&input)?;
+            println!(
+                "{}",
+                encode_roster(
+                    &key_from_hex(&request.key)?,
+                    &request.context,
+                    &request.roster
+                )?
+            );
+        }
+        "decode-roster" => {
+            let request: DecodeRequest = serde_json::from_str(&input)?;
+            println!(
+                "{}",
+                serde_json::to_string(&decode_roster(
                     &key_from_hex(&request.key)?,
                     &request.context,
                     &request.envelope

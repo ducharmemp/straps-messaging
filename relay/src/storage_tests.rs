@@ -353,3 +353,140 @@ async fn live_registration() {
         .unwrap();
     check("live-oversized-field", store.registry().await.is_err());
 }
+
+#[tokio::test]
+async fn duplicate_submit_wakes_waiter() {
+    let (_backend, _directory, store, _port) = start_backend().await;
+    let base = config(pair(1));
+    store.register(&base.registry(), true).await.unwrap();
+    let live = crate::live::Live::open(base, store.clone()).await.unwrap();
+    let app = crate::App::new(live, store, None);
+    let route = format!("{:032x}", 2);
+    let id = format!("{:032x}", 7);
+    let (first, second) = ("1".repeat(32), "2".repeat(32));
+    let put = |token| Operation::Put {
+        id: &id,
+        token,
+        payload: b"woken",
+    };
+    check(
+        "wake-created",
+        app.submit(&route, put(&first)).await == Ok(Outcome::Created),
+    );
+    let waiters = app.waiters_for(&route);
+    let notified = waiters.notify.notified();
+    tokio::pin!(notified);
+    notified.as_mut().enable();
+    check(
+        "wake-duplicate",
+        app.submit(&route, put(&second)).await == Ok(Outcome::Duplicate),
+    );
+    check(
+        "wake-duplicate-notifies",
+        tokio::time::timeout(Duration::ZERO, notified.as_mut())
+            .await
+            .is_ok(),
+    );
+}
+
+#[tokio::test]
+async fn latest_slot_replaces_and_expires() {
+    const TTL: u64 = 604_800_000;
+    let (_backend, _directory, store, port) = start_backend().await;
+    let route = "00000000000000000000000000000011";
+    let first = "00000000000000000000000000000022";
+    let second = "00000000000000000000000000000033";
+    check(
+        "latest-empty",
+        store.get_latest(route, 100).await.unwrap().is_none(),
+    );
+    store.put_latest(route, first, b"\0one", 100).await.unwrap();
+    check(
+        "latest-read",
+        store.get_latest(route, 100).await.unwrap() == Some((first.to_owned(), b"\0one".to_vec())),
+    );
+    store
+        .put_latest(route, second, b"two\xff", 200)
+        .await
+        .unwrap();
+    check(
+        "latest-replaced",
+        store.get_latest(route, 200).await.unwrap()
+            == Some((second.to_owned(), b"two\xff".to_vec())),
+    );
+    check(
+        "latest-live-before-deadline",
+        store.get_latest(route, 199 + TTL).await.unwrap().is_some(),
+    );
+    check(
+        "latest-expired-at-deadline",
+        store.get_latest(route, 200 + TTL).await.unwrap().is_none(),
+    );
+    let mut conn = redis::Client::open(format!("redis://127.0.0.1:{port}/"))
+        .unwrap()
+        .get_multiplexed_async_connection()
+        .await
+        .unwrap();
+    let ttl: i64 = redis::cmd("PTTL")
+        .arg(format!("straps-relay:v1:latest:{route}"))
+        .query_async(&mut conn)
+        .await
+        .unwrap();
+    check(
+        "latest-key-expiry",
+        ttl as u64 > TTL - 60_000 && ttl as u64 <= TTL,
+    );
+    for (name, value) in [
+        ("latest-invalid-short", b"0".to_vec()),
+        (
+            "latest-invalid-stamp",
+            format!("{:020}{first}x", 0)
+                .replacen('0', "a", 1)
+                .into_bytes(),
+        ),
+        (
+            "latest-invalid-id",
+            format!("{:020}{}x", u64::MAX, "G".repeat(32)).into_bytes(),
+        ),
+        (
+            "latest-invalid-upper-id",
+            format!("{:020}{}x", u64::MAX, "A".repeat(32)).into_bytes(),
+        ),
+        (
+            "latest-invalid-empty-payload",
+            format!("{:020}{first}", u64::MAX).into_bytes(),
+        ),
+    ] {
+        let _: () = redis::cmd("SET")
+            .arg(format!("straps-relay:v1:latest:{route}"))
+            .arg(value)
+            .query_async(&mut conn)
+            .await
+            .unwrap();
+        check(name, store.get_latest(route, 100).await.is_err());
+    }
+    check(
+        "latest-oversize",
+        crate::store::decode_latest(
+            [
+                format!("{:020}{first}", u64::MAX).into_bytes(),
+                vec![0; 64 * 1024 + 1],
+            ]
+            .concat(),
+            0,
+        )
+        .is_err(),
+    );
+    check(
+        "latest-max-size",
+        crate::store::decode_latest(
+            [
+                format!("{:020}{first}", u64::MAX).into_bytes(),
+                vec![0; 64 * 1024],
+            ]
+            .concat(),
+            0,
+        )
+        .is_ok_and(|value| value.is_some()),
+    );
+}

@@ -134,7 +134,10 @@ text = idle()
 check(result[1] and vim.deep_equal(vim.json.decode(text), record) and #calls == 4, 'answer is the correlated durable reply as data')
 vim.api.nvim_buf_delete(original, { force = true })
 local reopened = update(state.open_session_file(path))
-check(reopened and reopened ~= thread, 'reopening the same transcript starts a new thread')
+check(reopened and reopened ~= thread, 'reopening a rolled-over transcript starts a new thread')
+local kept_path = vim.api.nvim_buf_get_name(buf)
+vim.api.nvim_buf_delete(buf, { force = true })
+check(update(state.open_session_file(kept_path)) == reopened, 'reopening a transcript that was not renamed keeps its thread')
 for _, bad in ipairs({ '{', vim.json.encode({ status = 'sent', id = 'bad' }), vim.json.encode({ status = 'pending', id = mid }) }) do
   start('ask_app', question)
   finish(process(1, 'send-tracked'), bad)
@@ -143,7 +146,7 @@ for _, bad in ipairs({ '{', vim.json.encode({ status = 'sent', id = 'bad' }), vi
     'invalid receipt reports unknown outcome without resend or poll')
 end
 p = received_question()
-check(vim.json.decode(p.opts.stdin).from == 'Untitled task', 'question with no durable title uses fallback')
+check(vim.json.decode(p.opts.stdin).from == vim.fs.basename(vim.api.nvim_buf_get_name(buf)), 'question with no durable title uses the transcript basename')
 finish(process(2, 'reply'), vim.json.encode(vim.tbl_extend('force', record, { reply_to = unrelated.id })))
 text = idle()
 check(not result[1] and text:find(mid, 1, true) and #calls == 2, 'rejects lookup result for a different question')
@@ -182,28 +185,183 @@ finish(p, vim.json.encode(record))
 text = idle()
 check(raced and not result[1] and text:lower():find('cancel', 1, true) and #calls == 2,
   'stop after reply callback but before continuation suppresses even a valid answer')
+local function until_wait(page)
+  received_question()
+  finish(process(2, 'reply'), 'null')
+  finish(process(3, 'receive'), page or '[]')
+  finish(process(4, 'reply'), 'null')
+  return process(5, 'wait')
+end
 received_question()
 finish(process(2, 'reply'), 'null')
 finish(process(3, 'receive'), '[]')
-local defer, tick, timer = vim.defer_fn
-vim.defer_fn = function(fn, ms)
-  if ms ~= 1000 then return defer(fn, ms) end
-  tick, timer = fn, vim.uv.new_timer()
-  return timer
-end
 finish(process(4, 'reply'), 'null')
+check(vim.wait(300, function() return calls[5] end, 1) and calls[5].argv[4] == 'wait', 'the first wait starts with no pause')
+p = calls[5]
+loop.stop(buf)
+idle()
+check(p.killed and #calls == 5, 'stopping during wait kills the helper')
+local defer, tick, timer, pause_ms = vim.defer_fn
+local function capture_pause()
+  tick, timer, pause_ms = nil, nil, nil
+  vim.defer_fn = function(fn, ms)
+    if ms <= 500 or ms > 1000 then return defer(fn, ms) end
+    tick, timer, pause_ms = fn, vim.uv.new_timer(), ms
+    return timer
+  end
+end
+p = until_wait()
+capture_pause()
+finish(p, vim.json.encode({ status = 'empty' }))
 wait(function() return tick end)
 vim.defer_fn = defer
 loop.stop(buf)
 idle()
-check(timer:is_closing(), 'stopping between polls closes the timer')
+check(timer:is_closing(), 'stopping during the retry_ms pause after a fast empty wait closes it')
 tick()
 vim.wait(25)
-check(#calls == 4, 'late timer callback after stop starts no helper')
+check(#calls == 5, 'late timer callback after stop starts no helper')
+p = until_wait()
+vim.wait(300)
+capture_pause()
+finish(p, vim.json.encode({ status = 'empty' }))
+wait(function() return tick end)
+vim.defer_fn = defer
+loop.stop(buf)
+idle()
+check(pause_ms < 750, 'the retry_ms pause subtracts the time the wait took')
+p = until_wait()
+messenger._timing.fast_ms = 0
+capture_pause()
+finish(p, vim.json.encode({ status = 'later' }))
+wait(function() return calls[6] or tick end)
+vim.defer_fn = defer
+messenger._timing.fast_ms = 1000
+check(tick and not calls[6], 'a wait result with an unknown status waits for the retry_ms pause')
+loop.stop(buf)
+idle()
+local function answered(next_index)
+  finish(process(next_index, 'reply'), 'null')
+  finish(process(next_index + 1, 'receive'), '[]')
+  finish(process(next_index + 2, 'reply'), vim.json.encode(record))
+  return idle()
+end
+p = until_wait()
+capture_pause()
+finish(p, vim.json.encode({ status = 'ready' }))
+wait(function() return calls[6] or tick end)
+vim.defer_fn = defer
+check(not tick and calls[6] and calls[6].argv[4] == 'reply', 'a ready wait continues to reply lookup with no timer')
+text = answered(6)
+check(result[1] and vim.deep_equal(vim.json.decode(text), record), 'question answered after a ready wait')
+p = until_wait(vim.json.encode({ unrelated }))
+capture_pause()
+finish(p, vim.json.encode({ status = 'ready' }))
+finish(process(6, 'reply'), 'null')
+finish(process(7, 'receive'), vim.json.encode({ unrelated }))
+finish(process(8, 'reply'), 'null')
+wait(function() return calls[9] or tick end)
+vim.defer_fn = defer
+check(tick and not calls[9], 'a ready wait whose receive brings no new message waits for the retry_ms pause')
+tick()
+finish(process(9, 'wait'), vim.json.encode({ status = 'ready' }))
+text = answered(10)
+check(result[1] and vim.deep_equal(vim.json.decode(text), record), 'question answered after a throttled ready wait')
+p = until_wait()
+capture_pause()
+finish(p, vim.json.encode({ status = 'ready' }))
+finish(process(6, 'reply'), 'null')
+finish(process(7, 'receive'), '[]')
+finish(process(8, 'reply'), 'null')
+wait(function() return calls[9] or tick end)
+vim.defer_fn = defer
+check(tick and not calls[9], 'a ready wait whose receive returns an empty inbox waits for the retry_ms pause')
+tick()
+finish(process(9, 'wait'), vim.json.encode({ status = 'ready' }))
+text = answered(10)
+check(result[1] and vim.deep_equal(vim.json.decode(text), record), 'question answered after a throttled ready wait on an empty inbox')
+messenger._timing.fast_ms = 0
+p = until_wait()
+capture_pause()
+finish(p, vim.json.encode({ status = 'empty' }))
+wait(function() return calls[6] or tick end)
+vim.defer_fn = defer
+messenger._timing.fast_ms = 1000
+check(not tick and calls[6] and calls[6].argv[4] == 'reply', 'a slow empty wait continues to reply lookup with no timer')
+answered(6)
+for _, failure in ipairs({ 'straps-message-client: unknown command', 'straps-message-client: relay wait returned 503' }) do
+  p = until_wait()
+  capture_pause()
+  p.opts.stderr(nil, failure)
+  finish(p, '', 1)
+  wait(function() return tick end)
+  vim.defer_fn = defer
+  check(loop.running(buf) and #calls == 5, 'wait failure waits for the retry_ms pause without raising: ' .. failure)
+  tick()
+  text = answered(6)
+  check(result[1] and vim.deep_equal(vim.json.decode(text), record), 'question still answered after wait failure: ' .. failure)
+end
+p = until_wait()
+p.opts.stderr(nil, 'straps-message-client: relay wait returned 503')
+vim.wait(1200)
+capture_pause()
+finish(p, '', 1)
+wait(function() return calls[6] or tick end)
+vim.defer_fn = defer
+check(tick and not calls[6] and pause_ms == messenger._timing.retry_ms, 'a wait failure slower than retry_ms still waits the full retry_ms pause')
+tick()
+answered(6)
+p = until_wait()
+capture_pause()
+finish(p, vim.json.encode({ status = 'ready' }))
+finish(process(6, 'reply'), 'null')
+finish(process(7, 'receive'), vim.json.encode({ unrelated }))
+finish(process(8, 'reply'), 'null')
+wait(function() return calls[9] or tick end)
+vim.defer_fn = defer
+check(not tick and calls[9] and calls[9].argv[4] == 'wait', 'a ready wait whose receive brings a new message waits again with no timer')
+capture_pause()
+finish(calls[9], vim.json.encode({ status = 'empty' }))
+wait(function() return calls[10] or tick end)
+vim.defer_fn = defer
+check(tick and not calls[10], 'a fast empty wait after a ready wait waits for the retry_ms pause')
+tick()
+text = answered(10)
+check(result[1] and vim.deep_equal(vim.json.decode(text), record), 'question answered after a fast empty wait that followed a ready wait')
+local notes = {}
+local notify = vim.notify
+vim.notify = function(message) notes[#notes + 1] = message end
+local first = { id = ('d'):rep(32), text = 'first' }
+calls = {}
+messenger.setup({ helper = '/test/messenger', state = dir, agent_messages = true, watch = true })
+local watch_inbox = calls[1]
+check(watch_inbox and watch_inbox.argv[4] == 'inbox', 'watch starts with inbox')
+finish(watch_inbox, vim.json.encode({ first }))
+local function latest(name, except)
+  local found
+  assert(vim.wait(2500, function()
+    for _, call in ipairs(calls) do if call.argv[4] == name and call ~= except then found = call end end
+    return found
+  end, 1), 'watch did not start ' .. name)
+  return found
+end
+local watch_wait = latest('wait')
+received_question()
+finish(process(2, 'reply'), 'null')
+finish(process(3, 'receive'), vim.json.encode({ record, unrelated, first }))
+finish(process(4, 'reply'), vim.json.encode(record))
+idle()
+finish(watch_wait, vim.json.encode({ status = 'ready' }))
+local watch_receive = latest('receive', calls[3])
+finish(watch_receive, vim.json.encode({ record, unrelated, first }))
+vim.wait(2500, function() return #notes > 0 end, 1)
+check(#notes == 1 and notes[1]:find('2 new', 1, true), 'ask_app receive leaves messages unseen for watch')
+setup(true)
+vim.notify = notify
 for _, title in ipairs({ '', max_title .. 'x', 'bad\nline', 'bad\0nul', 'bad\127', 'bad\255' }) do
   start('message_app', { text = 'update' }, title)
   p = process(1, 'send-tracked')
-  check(vim.json.decode(p.opts.stdin).from == 'Untitled task', 'missing or unusable durable title uses fallback')
+  check(vim.json.decode(p.opts.stdin).from == vim.fs.basename(vim.api.nvim_buf_get_name(buf)), 'missing or unusable durable title uses the transcript basename')
   finish(p, receipt)
   idle()
 end

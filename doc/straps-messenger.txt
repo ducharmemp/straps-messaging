@@ -1,0 +1,672 @@
+*straps-messenger.txt*  Encrypted phone messages for Straps
+
+                                        *straps-messenger* *straps-messaging*
+Send and receive encrypted messages with the Android app through your relay.
+With `agent_messages` on, the agent can message or ask you; with
+`inbound_sessions` on, the phone can message any open top-level Straps
+session. straps-suite turns both on. An extension for Straps (|straps|).
+
+The extension lives in the straps-messaging repository. Its Lua module is
+`straps_messenger`, its straps-suite key is `messenger`, and its commands
+start with `:Messenger`.
+
+==============================================================================
+CONTENTS                                           *straps-messenger-contents*
+
+  1. Introduction ...................... |straps-messenger-intro|
+  2. Requirements ...................... |straps-messenger-requirements|
+  3. Installation ...................... |straps-messenger-install|
+  4. Quick start ....................... |straps-messenger-quickstart|
+  5. Commands .......................... |straps-messenger-commands|
+  6. Configuration ..................... |straps-messenger-config|
+  7. Agent tools ....................... |straps-messenger-agent-tools|
+  8. Data and privacy .................. |straps-messenger-privacy|
+  9. Troubleshooting ................... |straps-messenger-troubleshooting|
+  10. Upgrading ........................ |straps-messenger-upgrade|
+
+==============================================================================
+1. INTRODUCTION                                       *straps-messenger-intro*
+
+The extension connects Neovim to the Android app through three parts:
+
+  straps-message-client   The helper program. It pairs with the phone,
+                          encrypts and decrypts messages, and keeps keys and
+                          the inbox in the state directory.
+  relay                   A server you run. It queues encrypted messages
+                          while the phone or the machine is offline.
+  Android app             Reads messages and sends replies. See
+                          https://github.com/ducharmemp/straps-messaging-android
+
+The Neovim side runs the helper for every network operation. It never
+contacts the relay itself.
+
+A conversation is the set of messages that share a `thread_id`. Each Straps
+session buffer gets its own `thread_id`, so the phone shows one conversation
+per session. A session whose transcript is on disk gets an ID derived from the
+transcript's real path, so reopening the transcript later continues the same
+conversation. An ephemeral session, a session that messages the phone before
+its transcript is on disk, and a buffer whose path ID another session buffer
+already holds get a random ID. A buffer keeps its first ID while it exists.
+
+==============================================================================
+2. REQUIREMENTS                                *straps-messenger-requirements*
+
+- Neovim 0.11 or newer. vim.pack needs Neovim 0.12.
+- Straps, loaded before `setup()` when `agent_messages`, `agent_drafts` or
+  `inbound_sessions` is on. `inbound_sessions` needs a Straps revision with
+  `steering.deliver`, `steering.stranded_phone` and `loop.can_start`
+  (|straps-api-delivery|).
+- `straps-message-client` on `PATH`, or an absolute path in `helper`.
+- A relay and a paired phone. Follow the procedure at
+  https://github.com/ducharmemp/straps-messaging#get-started
+
+==============================================================================
+3. INSTALLATION                                     *straps-messenger-install*
+
+straps-suite installs the extension as `extensions.messenger`
+(|straps-suite-messenger|) and turns on `agent_messages`, `agent_drafts` and
+`inbound_sessions`. The suite's Nixvim module and its `trynix` package (a
+flake package that starts Neovim with the suite configured) put
+`straps-message-client` on Neovim's `PATH`.
+
+Install the helper. Its Nix package builds only for x86_64 and aarch64 Linux:
+>sh
+  nix profile add github:ducharmemp/straps-messaging#straps-message-client
+<
+Without Nix, or on other systems, install the Rust toolchain (`cargo`),
+OpenSSL development files and `pkg-config`, then run from a clone of the
+repository (untested outside Linux):
+>sh
+  cargo install --locked --path rust
+<
+lazy.nvim: >lua
+    {
+      'ducharmemp/straps-messaging',
+      lazy = false,
+      dependencies = { 'ducharmemp/straps' },
+      main = 'straps_messenger',
+      opts = {},
+    }
+<
+Keep your Straps spec with its `setup()` call; lazy.nvim runs it before this
+extension's setup.
+
+vim.pack (requires Neovim 0.12): >lua
+    vim.pack.add({
+      'https://github.com/ducharmemp/straps',
+      'https://github.com/ducharmemp/straps-messaging',
+    })
+    require('straps').setup()
+    require('straps_messenger').setup()
+<
+The flake has no Nixvim module and no Vim plugin package. Nixvim users get
+the extension through straps-suite.
+
+==============================================================================
+4. QUICK START                                   *straps-messenger-quickstart*
+
+After the phone is paired:
+
+1. Run |:MessengerDraft| with the text `Hello from Neovim`. A split opens
+   with the text.
+2. Run `:MessengerSend` in that split. Neovim shows the full text and asks
+   "Send this full message?". Select `Send`.
+3. Neovim reports "Message sent". Tap Refresh inbox on the phone and read the
+   message.
+4. Reply on the phone, then run `:MessengerReceive`. A split lists the reply.
+
+==============================================================================
+5. COMMANDS                                        *straps-messenger-commands*
+
+                                                        *:MessengerDraft*
+:MessengerDraft [text]
+        Open an editable draft split that holds [text]. Drafts hold 1 to
+        65,536 bytes without NUL. The protocol accepts at most 8,192 UTF-8
+        bytes of text, so the helper rejects a longer message at send time.
+
+                                                        *:MessengerReply*
+:MessengerReply {id}
+        Open a draft that replies to message {id}. {id} is the 32
+        lowercase hexadecimal characters in the `id` line of a received
+        message.
+
+                                                        *:MessengerSend*
+:[range]MessengerSend
+        Without a range, send the whole current draft. With a range, send
+        those lines; in a reply draft the reply target carries over. The
+        command shows the text in a read-only split and asks for approval.
+        Nothing is sent until you select `Send`. Outside a draft, a range is
+        required.
+
+                                                        *:MessengerReceive*
+:MessengerReceive
+        Fetch every queued message from the relay, save each one before
+        acknowledging it, and show the newest 16 saved messages. Each
+        message shows a JSON line with its `id`, `reply_to` and, for a
+        message sent to a session from the phone, `thread_id`, then the
+        text. The command waits up to 65 seconds. After a timeout it opens
+        the messages saved before the timeout.
+
+                                                        *:MessengerInbox*
+:MessengerInbox [offset]
+        Show up to 16 saved messages, newest first, without contacting the
+        relay. [offset] skips that many messages: use 16, 32 and so on for
+        older pages. New messages shift the pages. The helper keeps at most
+        4096 messages, fewer when their size would pass 64 MiB. It removes
+        the oldest message first. It removes a phone session message that
+        neither `sync` nor `reply` has returned only when no other message
+        remains to remove, so an old phone message can outlast newer ones.
+
+                                                        *:MessengerRetry*
+:MessengerRetry
+        Ask for confirmation, then resubmit every pending message under its
+        original ID and exact bytes. Use it only when you intend to submit
+        all pending messages. It does not resume an interrupted `ask_app`
+        wait.
+
+                                                        *:MessengerWatch*
+:MessengerWatch
+        Report the state of the |straps-messenger-watch| loop: "Watch
+        running", "Watch retrying after errors", "Watch stopped (relay or
+        helper does not support waiting)" or "Watch off". With
+        |straps-messenger-inbound_sessions| on, "Watch stopped" means the
+        watch checks every 60 seconds instead of waiting, unless the status is
+        `helper_too_old`. That option also makes the command check for a
+        pairing and start the feature when it finds one, and the report adds
+        "Phone sessions: STATUS", with STATUS one of the values that
+        `status()` returns.
+
+==============================================================================
+6. CONFIGURATION          *straps-messenger-config* *straps-messenger-options*
+
+Call `require('straps_messenger').setup({...})`, or set the same keys in
+straps-suite's `extensions.messenger`.
+
+                                                  *straps-messenger-helper*
+helper          (string, default `'straps-message-client'`)
+        Command name on `PATH`, or an absolute path to the helper.
+
+                                                   *straps-messenger-state*
+state           (string, default `stdpath('state') .. '/straps-messenger'`)
+        Absolute path of the helper's state directory. The default is
+        `~/.local/state/nvim/straps-messenger` unless `XDG_STATE_HOME` or
+        `NVIM_APPNAME` changes it. `setup()` creates the directory's parent;
+        the helper creates the directory itself with mode 0700.
+
+                                          *straps-messenger-agent_messages*
+agent_messages  (boolean, default false; straps-suite sets true)
+        Register the agent tools `message_app` and `ask_app`. See
+        |straps-messenger-agent-tools|.
+
+                                            *straps-messenger-agent_drafts*
+agent_drafts    (boolean, default false; straps-suite sets true)
+        Register the agent tool `messenger_draft`.
+
+                                                   *straps-messenger-watch*
+watch           (boolean, default false)
+        Keep a request waiting on the relay while Neovim runs, and receive
+        each message as it arrives. Each arrival shows "N new message(s). Run
+        :MessengerInbox", with "N+" when the helper returned a full page of
+        16; run |:MessengerInbox| to read them. N leaves out phone messages to
+        sessions (|straps-messenger-inbound_sessions|), which go to their
+        sessions instead. The count includes v1 replies that `ask_app` already
+        returned to the agent. A message that a running `ask_app` receives
+        first can show no notification when it arrives; a later notification
+        counts it unless you read the inbox first. Watch stops when the relay
+        or helper does not support waiting. After three errors with no success
+        in between it notifies and retries every 30 seconds; see "Watch
+        retrying after errors: ..." in |straps-messenger-troubleshooting| for
+        when it recovers. Check its state with
+        |:MessengerWatch|. With |straps-messenger-inbound_sessions| on, watch
+        starts only once the machine is paired, and stops when the pairing
+        disappears, unless the helper is too old for `inbound_sessions`. Needs
+        the relay and helper from the release that added this option
+        (|straps-messenger-upgrade|).
+
+                                        *straps-messenger-inbound_sessions*
+inbound_sessions (boolean, default false; straps-suite sets true)
+        List every open top-level Straps session on the phone, and enter a
+        phone message to a session as if you typed it in that session's
+        composer: Straps steers a running session with it, or submits it
+        to an idle session and starts a run. A subagent session is not
+        listed, but a subagent transcript you reopen later is top-level and
+        is listed. A phone message cannot answer a permission prompt.
+        Needs a Straps revision with `steering.deliver`,
+        `steering.stranded_phone` and `loop.can_start`
+        (|straps-api-delivery|), and the helper, relay and app from the
+        release that added this option (|straps-messenger-upgrade|).
+
+        The feature starts only when the helper's state directory holds a
+        pairing (`state.json`). Until then it runs no helper; it checks again
+        every 60 seconds, on |FocusGained| and on |:MessengerWatch|. When the
+        pairing disappears, the next watch error stops the feature until the
+        check finds a pairing again.
+
+        While it runs, the |straps-messenger-watch| loop runs even when
+        `watch` is false, but without "N new message(s)" notifications: with
+        `watch` false, check |:MessengerInbox| yourself. After each wait
+        result the loop runs the helper's `sync` command. `sync` publishes the
+        session list to the relay when the list changed or is 30 minutes old,
+        and hands out phone messages for this Neovim's sessions. A phone
+        message reaches its session within one wait (about 8 seconds) of
+        arriving. When the relay or helper cannot wait, Neovim receives and
+        runs `sync` every 60 seconds. The phone shows a session as Live while
+        its list is under 2 hours old.
+
+        Several Neovims can share one state directory. Each registers its own
+        sessions; the phone lists the first 64 sessions across them, and a
+        phone message goes to the Neovim that holds its session. One Neovim
+        lists at most 64 sessions, the most recently focused ones. The phone
+        shows the sessions sorted by title, ignoring case, then by exact
+        title, then by thread ID. The helper registers at most 16 Neovims per
+        state directory and refuses `sync` from a 17th, which then shows
+        "Watch retrying after errors". Its watch keeps waiting and receiving,
+        but the phone does not list its sessions until a registered Neovim
+        leaves or exits. The relay holds at most 8 waits per route, so a ninth
+        Neovim's waits fail with 503. After a failed wait, receive or inbox
+        read, the watch runs `sync` before it retries, so the phone's list of
+        that Neovim's sessions stays current. Phone messages reach its
+        sessions when another Neovim that shares the state directory receives
+        them, or when one of its own waits succeeds.
+
+        Neovim notifies when a phone message is not delivered, with the
+        reason. The message stays in |:MessengerInbox|. See "Phone message
+        for SESSION not delivered" in |straps-messenger-troubleshooting|
+        for each reason. Phone text that steered a run which then ended
+        without a final answer waits for the next send, as typed steering
+        does. Neovim notifies when that happens.
+
+        Contextual authorization mode (|straps-contextual-authorization|)
+        refuses phone messages: while it is on, this Neovim lists no sessions.
+        Sessions from other Neovims that share the state directory stay
+        listed.
+
+        Each `sync` takes the helper's lock once; a watch cycle runs `sync`
+        again while the helper reports more records to deliver, for at most 16
+        `sync` calls per cycle. A `sync` that publishes the session list holds
+        the lock while it writes to the relay, for up to 15 seconds, and other
+        helper calls wait.
+
+        Limitations:
+        - The relay can delay a phone message. A message can start or steer
+          its session up to 24 hours after the phone sent it, by the two
+          clocks. After a crash, the restarted Neovim reports a message queued
+          for a closed session as not delivered
+          (|straps-messenger-troubleshooting|) at the first `sync` after it
+          receives the message. A session you reopen before that `sync` runs
+          can still be started by the message, within 24 hours.
+        - The relay can withhold a phone message. Once the helper accepts a
+          later one, the withheld message is lost.
+        - Delivery happens at most once. If Neovim exits between `sync` and
+          the delivery, the message stays only in |:MessengerInbox|.
+        - Two Neovims holding the same transcript share its conversation;
+          only the Neovim the helper chose receives its messages. An
+          `ask_app` in the other Neovim can miss its answer: when the chosen
+          Neovim runs `sync` first, the answer enters its copy of the
+          session as a phone message.
+        - When Neovim crashes, or its exit cannot reach the helper within 3
+          seconds, the phone shows its sessions as Live until another
+          Neovim runs `sync`, or for up to 2 hours. The next `sync` from
+          any Neovim reports messages to them as not delivered.
+        - Where `/proc` is absent (macOS), a new process that reuses a
+          crashed Neovim's PID keeps that Neovim's sessions listed.
+        - A live Neovim in another PID namespace (a container) that shares the
+          state directory looks dead to the helper, so another Neovim's `sync`
+          removes its sessions until its next `sync`. The two Neovims then
+          change the list about every 8 seconds, and each change costs a list
+          write and a send reservation.
+        - List writes use the same 2^20 send reservations as `message_app`
+          and `ask_app`. When they run out, pair again.
+        - An agent that can run Lua in Neovim can call `steering.deliver` and
+          so act as the phone. A process that can write the state directory,
+          or run the helper against it, can do the same: it can add a record
+          that the next `sync` delivers, or register a fake Neovim that takes
+          a session's messages. Straps runs agent shell commands as your user,
+          so an approved shell command can do this.
+        - A Neovim that runs an older version of this extension against
+          the same state directory shows "Skipped invalid helper messages"
+          for phone messages to sessions.
+
+        `require('straps_messenger').status()` returns the first of these
+        that holds: `off` (option off), `helper_too_old` (the helper has no
+        `sync` command), `unpaired`, `refused` (contextual authorization
+        mode), `relay_unsupported` (the relay cannot store a session list),
+        `watch_unsupported` (Neovim polls every 60 seconds), `retrying`
+        (the session list or watch is failing), or `running`.
+
+Example: >lua
+    require('straps_messenger').setup({
+      helper = '/absolute/path/to/straps-message-client',
+      state = '/absolute/path/to/state',
+    })
+<
+In straps-suite, turn the phone tools off with
+`extensions.messenger.agent_messages = false`, the draft tool off with
+`extensions.messenger.agent_drafts = false`, and phone messages to sessions
+off with `extensions.messenger.inbound_sessions = false`.
+
+==============================================================================
+7. AGENT TOOLS                                  *straps-messenger-agent-tools*
+
+`setup()` refuses to replace an existing registry entry with the same name.
+`ask_user` still asks in Neovim; these tools are separate.
+
+                             *tool.message_app* *straps-messenger-message_app*
+message_app(text)
+        Send an update that needs no answer. `text` holds 1 to 8,192 bytes
+        without NUL. Success means the relay accepted the message. The app
+        sends no push notifications; tap Refresh inbox on the phone to fetch
+        it.
+
+                                     *tool.ask_app* *straps-messenger-ask_app*
+ask_app(question, context, choices?)
+        Ask a question you can answer from the phone. The message holds the
+        question, a "Context:" block and a numbered "Choices:" list, at most
+        8,192 bytes in total. Choices are suggestions; free text works.
+        Reply under that question in the app. Between receives, Straps
+        waits on the relay for up to 10 seconds (15 when the relay is slow
+        to accept the connection) and receives as soon as a message
+        arrives; with a relay or helper that cannot wait, it receives about
+        once a second. It returns the first saved reply to that ID. With
+        |straps-messenger-watch| on, a reply that watch receives first can
+        take as long as that wait to reach the agent. While the watch of
+        |straps-messenger-inbound_sessions| is running (not retrying or
+        unsupported), `ask_app` runs no receive of its own: it checks for the
+        reply after each of the watch's waits, and `sync` keeps the reply for
+        `ask_app` instead of entering it into the session. The reply is data
+        for the tool. It cannot approve a separate tool call.
+
+        Keep Neovim open while waiting. `:StrapsStop` ends the wait and does
+        not recall the submitted message. A restart does not resume the
+        question. A reply that arrives after the wait ended reaches the
+        session as a phone message (|straps-messenger-inbound_sessions|) and
+        starts or steers it, when the session is listed; otherwise it stays
+        in |:MessengerInbox|.
+
+                     *tool.messenger_draft* *straps-messenger-messenger_draft*
+messenger_draft(text, reply_to?)
+        Open a draft split for you to review. It sends nothing and runs no
+        helper. Send it with |:MessengerSend|.
+
+Each message from `message_app` and `ask_app` carries the session title at
+submission. When the title is missing or unusable, the message carries the
+transcript's file name, or the full buffer name for an ephemeral session, or
+"Untitled task" when the buffer has no name. Both tools use the session's
+conversation. A title change keeps the conversation. A transcript rollover
+(|straps-rollover|) keeps it while the buffer stays open. Reopening a saved
+transcript continues its conversation, except a rolled-over transcript, which
+reopens as a new conversation, and a predecessor transcript opened beside its
+successor's buffer.
+
+If the helper cannot confirm that the relay accepted a message, the tool
+reports "Cannot confirm delivery". Do not send the same text as a new
+message: the original may still be pending. Check the app, then use
+|:MessengerRetry| if you intend to submit all pending messages.
+
+==============================================================================
+8. DATA AND PRIVACY         *straps-messenger-privacy* *straps-messenger-data*
+
+Messages go only to the relay you configure. The helper encrypts each
+message with a key that the relay never holds.
+
+What the relay can read:
+- Every protected header field: `alg`, `enc`, `v`, `pair`, `route`, `mid`
+  and `direction`.
+- Route and message identifiers, message sizes and timing. The relay's
+  database keeps them, and copies can remain in logs and backups after
+  deletion.
+- The IP address of each request, from either device, for every send,
+  receive and pairing message. The relay program discards it; the HTTPS
+  proxy in front of the relay receives it and can log it.
+- With |straps-messenger-watch| on, or while
+  |straps-messenger-inbound_sessions| runs, the editor sends an authenticated
+  request about every 8 seconds while Neovim runs, so the relay and proxy
+  learn when the editor is open, and the proxy learns from which IP address.
+  On a relay shared with other pairs, a client that holds receive tokens for 8
+  routes can count the relay's waiting requests and so tell when watch runs.
+- With |straps-messenger-inbound_sessions| on, the times at which the
+  session list changes (a session opens, closes or is renamed), a write every
+  30 minutes, a retry at each backoff step while writes fail, and one write an
+  hour while the relay does not support session lists. The helper pads each
+  list to the same size. The relay cannot tell how many sessions a list holds
+  or how long their titles are.
+- During pairing: the slot ID, `SHA-256(W)`, `W` and the commitment `c`,
+  which derive from the pairing code or the machine's secret nonce, plus
+  public keys, ciphertext and authentication tags. Each code-derived value
+  lets the relay test guesses of the code offline; the code's 128 random
+  bits make that search infeasible. The pairing code itself never reaches
+  the relay.
+- During pairing: the timing of each message and whether the machine wrote
+  its final message.
+
+What the relay cannot read: `text`, the session title (`from`), `thread_id`,
+`reply_to`, the phone's `seq` and `sent_at`, and the session list.
+
+What the agent sends: with `agent_messages` on, the agent can send the text
+of `message_app` and the question, context and choices of `ask_app` to your
+phone through the relay, encrypted, with the session title and the
+conversation's `thread_id`. straps-suite turns `agent_messages` on. The
+phone's reply returns to the agent as a tool result, so the session's
+provider receives its text with the rest of the session.
+
+What the session list sends: with `inbound_sessions` on, the title and
+`thread_id` of every listed session go to the relay, encrypted, at the times
+described above. straps-suite turns `inbound_sessions` on. A phone message
+to a session becomes your input to that session, so the session's provider
+receives it, and the agent acts on it as on text you typed. Anyone holding
+the paired phone can start and steer your sessions; Straps' permission
+prompts apply to its messages as to yours, and a phone message cannot answer
+them.
+
+What stays on the machine: the state directory holds the keys, the plaintext
+of received messages and, with `inbound_sessions` on, the titles and thread
+IDs of the sessions each running Neovim lists, with mode 0700 and files with
+mode 0600. The helper does not encrypt it at rest; protect it with your
+account and disk encryption.
+
+Static keys give no forward secrecy. The full protocol, including what the
+relay learns, is in
+https://github.com/ducharmemp/straps-messaging/blob/main/PROTOCOL.md
+
+==============================================================================
+9. TROUBLESHOOTING                          *straps-messenger-troubleshooting*
+
+"Cannot start helper: ..."
+        Neovim cannot run `helper`. Put `straps-message-client` on `PATH`
+        or set `helper` to its absolute path.
+
+"Helper failed (1): ..."
+        The helper exited with an error. The text after the colon is its
+        message. A send that the relay refuses or cannot reach keeps the
+        message pending for |:MessengerRetry|. The helper does not save a
+        message that it rejects as invalid or that exceeds its pending
+        limit.
+
+"Select lines or open MessengerDraft first"
+        |:MessengerSend| ran outside a draft without a range.
+
+"Skipped invalid helper messages"
+        The helper returned a record with an unexpected shape. The command
+        shows the valid records. An older version of this extension shows
+        it for phone messages to sessions; update the extension.
+
+"Agent messages are disabled" or "Agent drafts are disabled"
+        Set `agent_messages` or `agent_drafts` to true.
+
+"tool.message_app already exists; refusing to replace registry permissions"
+        Another plugin defined a tool with that name. The same check applies
+        to `ask_app` and `messenger_draft`.
+
+"Watch stopped (relay or helper does not support waiting)"
+        Three waits in a row each returned within a second with no message.
+        Update the relay (|straps-messenger-upgrade|), then call `setup()`
+        again with the same options or restart Neovim. A proxy that drops the
+        `?wait=8` query string causes the same stop; see "HTTPS proxy" in the
+        relay README:
+      https://github.com/ducharmemp/straps-messaging/blob/main/relay/README.md
+        A second receiver on the same route, such as another Neovim using the
+        same state directory, or an `ask_app` receive that takes a message
+        first, can also cause this stop. With
+        |straps-messenger-inbound_sessions| on, the watch does not stop: it
+        checks for messages every 60 seconds, and |:MessengerWatch| reports
+        "Phone sessions: watch_unsupported". After a "Watch stopped (helper
+        HELPER ...)" stop, |:MessengerWatch| reports this text.
+
+"Watch stopped (helper HELPER does not support waiting)"
+        HELPER is the |straps-messenger-helper| setting. That helper does
+        not know the `wait` command. Update the helper
+        (|straps-messenger-upgrade|), then call `setup()` again with the
+        same options or restart Neovim.
+
+"Watch retrying after errors: ..."
+        Three of watch's inbox reads, waits or receives failed with no success
+        in between, or three of its syncs did. Watch counts the two kinds
+        apart. The text after the colon is the last error. Watch retries every
+        30 seconds and recovers when neither kind has three failures in a row:
+        a successful sync clears sync failures, and a successful inbox read or
+        receive, or a wait that lasts at least a second with no message,
+        clears the others. On a machine that is not paired, or without the
+        helper, every request fails; pair the machine
+        (|straps-messenger-requirements|) or set `watch = false` there. With
+        |straps-messenger-inbound_sessions| on, an unpaired machine runs no
+        watch.
+
+        "relay wait returned 401" means the relay refused the pair's
+        credentials, for example before it approved the pair's routes. "relay
+        wait returned 503" can mean that 8 waits are already open on the route
+        (watch in each Neovim that uses the same state directory holds one,
+        and each running `ask_app` holds one unless the
+        |straps-messenger-inbound_sessions| watch is running), or that 64
+        waits are open across the relay, counting other pairs, or that the
+        relay's Kvrocks backend is down or timed out. A relay that is down for
+        more than about 2 seconds, for example during a restart, produces this
+        notice with "relay wait returned 502" from the HTTPS proxy, or a
+        connection error when the proxy or the relay host is unreachable. An
+        `ask_app` call whose wait fails falls back to receiving about once a
+        second; one whose receive fails ends with "Receive failed for accepted
+        question".
+
+"Helper stopped by signal N"
+        The helper was killed before it finished, for example by an
+        out-of-memory killer. Run the command again.
+
+"Phone message for SESSION not delivered (REASON). It stays in ..."
+        |straps-messenger-inbound_sessions| could not enter the message.
+        SESSION is the session's title, its thread ID when no open buffer
+        holds the thread, or "an unknown session" when the record has no
+        thread ID. Read it with |:MessengerInbox|. The reasons:
+        - "message more than 24 hours old, or phone clock off": the phone sent
+          the message more than 24 hours before the helper received it, by the
+          two clocks. Either the message waited that long (for example, while
+          the machine slept), or the clock on the phone or the machine is
+          wrong; correct a wrong clock. The message is not delivered again.
+        - "session not open": the session is closed, or it is open but left
+          off the list (see "Sessions left off the phone because 64 more
+          recently focused sessions are listed: ..."). Open the session's
+          transcript, or close other sessions; later messages reach it. The
+          Neovim that runs `sync` first reports this reason, so whether it
+          reads "session not open" or "contextual authorization mode" depends
+          on that Neovim's mode, not on the mode of the Neovim that held the
+          session.
+        - "session cut by the 64-session cap": close sessions in other
+          Neovims that share the state directory.
+        - "contextual authorization mode": Straps refuses phone messages
+          while |straps-contextual-authorization| is on.
+        - "context transaction fault": the session needs reconciliation
+          and refuses every start; open a new session.
+        - "a context operation is active" or "a replay operation is
+          active": send the message again after the operation ends.
+        - "session stopped before the message could steer it": you stopped
+          or closed the session while it waited for |:StrapsSendNow|.
+        - "empty message": the text held no non-space character.
+        - "error: ...": Straps raised an error while entering the message,
+          for example because the session buffer is not modifiable.
+          Correct the cause shown, then send the message again.
+
+"Phone message delivery failed: ..."
+"Session sync handling failed: ..."
+        Neovim raised an error while handling a `sync` result. The watch
+        keeps running. Report the error text as a bug. |:MessengerInbox|
+        keeps the messages the helper already handed over.
+
+"Watch retrying after errors: Cannot build the session list: ..."
+"Watch retrying after errors: Invalid sync result"
+        The first text means Neovim raised an error while listing its
+        sessions, before `sync` ran; report it as a bug. The second means
+        the helper printed `sync` output the extension cannot read; check
+        that the helper and extension come from the same release
+        (|straps-messenger-upgrade|). Both appear after three such errors
+        in a row, and the watch keeps retrying.
+
+"Sessions left off the phone because ..."
+        "other Neovims hold the first 64": Neovims that share the state
+        directory list 64 sessions before this one's. "64 more recently
+        focused sessions are listed": this Neovim lists at most 64.
+        "another session holds their thread": two buffers hold the same
+        thread ID; the phone lists the more recently focused one.
+
+"N unread phone message(s) were pruned from the full inbox."
+        The inbox reached its limit while phone messages waited for their
+        sessions. Read the rest with |:MessengerInbox|.
+
+"straps: a phone message is queued in FILE and goes with the next send"
+        A phone message is still queued in the session after a run ended
+        without a final answer, or after the typed text of a |:StrapsSendNow|
+        started no run. FILE is the file name of the session's transcript, or
+        the session number N of an ephemeral session (`straps://session/N`).
+        Send in that session (|:StrapsSend|) to deliver it.
+
+"Phone message for SESSION is in the transcript, and no run started ..."
+        Straps added the text to the transcript and started no run. The
+        next send includes it.
+
+"N phone message(s) dropped as repeats ..."
+        The helper dropped phone messages whose sequence number it had
+        already passed. Either the pairing document was imported again after
+        the app lost its data (pair again), or the relay served old records,
+        for example from a restored backup.
+
+"Session list not published; retrying: ..."
+        The relay refused or did not answer the session list write, or the
+        helper could not encode the list. The helper retries with a growing
+        delay of up to 15 minutes, and phone messages keep arriving. "send
+        reservations exhausted" does not clear with retries: pair again
+        (|straps-messenger-requirements|).
+
+"The relay does not support session lists, ..."
+        Upgrade the relay (|straps-messenger-upgrade|).
+
+"Phone sessions need a straps-message-client with the sync command, ..."
+        Upgrade the helper, then call `setup()` again or restart Neovim.
+
+The phone shows "Not approved on relay yet"
+        The relay has not approved the pair's routes. Select Approve on
+        relay on the phone and approve them, then run |:MessengerRetry|.
+
+==============================================================================
+10. UPGRADING                                       *straps-messenger-upgrade*
+
+Update the Android app first, then the relay, then the helper, then this
+extension together with Straps. The full procedure and its verification step
+are at https://github.com/ducharmemp/straps-messaging#upgrading
+
+This release derives `thread_id` from the transcript path, whether or not
+|straps-messenger-inbound_sessions| is on, so a session that was open before
+the upgrade shows on the phone as a new conversation.
+
+|straps-messenger-watch| needs the relay and the helper from the release that
+added it, or a later one. With an older relay or helper, watch stops and
+`ask_app` receives about once a second. To check the helper, run
+`straps-message-client` with no arguments: its usage line lists `wait`. With
+straps-suite through Nixvim or `trynix`, this checks the helper on your
+shell's PATH; run `:!straps-message-client` inside Neovim to check the one the
+suite gives Neovim. To check the relay, run the waiting-read check in the
+Upgrading section of the README. Turning watch on and running
+|:MessengerWatch| after one minute also works when a wait round trip takes
+under a second: "Watch running" then means both support waiting. An old helper
+stops watch at its first wait, and an old relay stops it after three fast
+empty waits. Errors change the status only after three failures in a row,
+which can take up to about 47 seconds when each request times out after 15
+seconds.
+
+ vim:tw=78:ts=8:ft=help:norl:

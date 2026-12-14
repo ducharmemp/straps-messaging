@@ -255,6 +255,10 @@ impl Relay {
         self.client.get(self.url(route))
     }
 
+    fn get_query(&self, route: &str, query: &str) -> RequestBuilder {
+        self.client.get(format!("{}?{query}", self.url(route)))
+    }
+
     fn delete(&self, route: &str, ack: &str) -> RequestBuilder {
         self.client.delete(self.url(route)).header("ack-token", ack)
     }
@@ -269,6 +273,26 @@ impl Relay {
 
     fn ack(&self, route: Route, ack: &str) -> Response {
         send(self.delete(route.id, ack).bearer_auth(token(route.receive)))
+    }
+
+    fn latest_url(&self, route: &str) -> String {
+        format!("{}/latest", self.url(route))
+    }
+
+    fn latest_put(&self, route: &str, message: Option<&str>, body: Vec<u8>) -> RequestBuilder {
+        let request = self
+            .client
+            .put(self.latest_url(route))
+            .header(CONTENT_TYPE, "application/octet-stream")
+            .body(body);
+        match message {
+            Some(message) => request.header("message-id", message),
+            None => request,
+        }
+    }
+
+    fn latest_get(&self, route: &str) -> RequestBuilder {
+        self.client.get(self.latest_url(route))
     }
 
     fn slot_url(&self, slot: &str, index: &str) -> String {
@@ -536,6 +560,22 @@ fn encrypted_bytes_survive_restarts_and_backend_outage_returns_503() {
     status(sender.submit(route, &id(2), "while offline"), 503);
     status(recipient.receive(route), 503);
     status(recipient.ack(route, &before_outage), 503);
+    status(
+        send(
+            sender
+                .latest_put(route.id, Some(&id(3)), b"x".to_vec())
+                .bearer_auth(token(route.send)),
+        ),
+        503,
+    );
+    status(
+        send(
+            recipient
+                .latest_get(route.id)
+                .bearer_auth(token(route.receive)),
+        ),
+        503,
+    );
 
     fixture.stop_relay();
     fixture.db = start_kvrocks(fixture.db_address, fixture.root.path());
@@ -911,4 +951,413 @@ fn pairing_routes_are_absent_when_disabled() {
     let relay = &fixture.relay;
     status(relay.slot_put(&id(0x51), "1", vec![0; 40]), 404);
     status(relay.slot_get(&id(0x51), "1"), 404);
+}
+
+fn raw_request(relay: &Relay, head: &str) -> std::net::TcpStream {
+    use std::io::Write as _;
+    let mut stream = std::net::TcpStream::connect(relay.address).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(15)))
+        .unwrap();
+    stream.write_all(head.as_bytes()).unwrap();
+    stream
+}
+
+fn raw_get(relay: &Relay, target: &str, bearer: &str) -> std::net::TcpStream {
+    raw_request(
+        relay,
+        &format!("GET {target} HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {bearer}\r\n\r\n"),
+    )
+}
+
+fn hold_wait(relay: &Relay, route: Route) -> std::net::TcpStream {
+    raw_get(
+        relay,
+        &format!("/v1/mailboxes/{}?wait=8", route.id),
+        &token(route.receive),
+    )
+}
+
+fn raw_response(mut stream: std::net::TcpStream) -> String {
+    use std::io::Read as _;
+    let mut response = Vec::new();
+    let _ = stream.read_to_end(&mut response);
+    String::from_utf8_lossy(&response).into_owned()
+}
+
+fn raw_status(stream: std::net::TcpStream) -> Option<u16> {
+    raw_response(stream).split(' ').nth(1)?.parse().ok()
+}
+
+fn wait(relay: &Relay, route: Route, seconds: u8) -> (Response, Duration) {
+    let start = Instant::now();
+    let response = send(
+        relay
+            .get_query(route.id, &format!("wait={seconds}"))
+            .bearer_auth(token(route.receive)),
+    );
+    (response, start.elapsed())
+}
+
+#[test]
+fn wait_returns_message_posted_during_wait() {
+    let fixture = Fixture::running();
+    let relay = &fixture.relay;
+    let route = ROUTES[0];
+    let message = id(1);
+    let held = hold_wait(relay, route);
+    thread::sleep(Duration::from_millis(1000));
+    let submitted = Instant::now();
+    status(relay.submit(route, &message, b"woken".as_slice()), 201);
+    let response = raw_response(held);
+    let answered = submitted.elapsed();
+    check!(response.starts_with("HTTP/1.1 200 "));
+    check!(response.contains(&format!("message-id: {message}\r\n")));
+    check!(response.ends_with("\r\n\r\nwoken"));
+    check!(answered < Duration::from_secs(3));
+}
+
+#[test]
+fn wait_on_empty_mailbox_returns_204_after_wait() {
+    let fixture = Fixture::running();
+    let (response, elapsed) = wait(&fixture.relay, ROUTES[0], 2);
+    status(response, 204);
+    check!(elapsed >= Duration::from_millis(1900));
+    check!(elapsed < Duration::from_millis(4500));
+    let (response, elapsed) = wait(&fixture.relay, ROUTES[0], 1);
+    status(response, 204);
+    check!(elapsed >= Duration::from_millis(900));
+    check!(elapsed < Duration::from_millis(3500));
+}
+
+#[test]
+fn wait_on_nonempty_mailbox_returns_at_once() {
+    let fixture = Fixture::running();
+    let message = id(1);
+    status(fixture.relay.submit(ROUTES[0], &message, "queued"), 201);
+    let (response, elapsed) = wait(&fixture.relay, ROUTES[0], 2);
+    received(response, &message, b"queued");
+    check!(elapsed < Duration::from_millis(1500));
+}
+
+#[test]
+fn wait_is_scoped_to_route() {
+    let fixture = Fixture::running();
+    let relay = &fixture.relay;
+    let (response, elapsed) = thread::scope(|scope| {
+        let waiter = scope.spawn(|| wait(relay, ROUTES[0], 2));
+        thread::sleep(Duration::from_millis(500));
+        status(relay.submit(ROUTES[2], &id(1), "elsewhere"), 201);
+        waiter.join().unwrap()
+    });
+    status(response, 204);
+    check!(elapsed >= Duration::from_millis(1900));
+    check!(elapsed < Duration::from_millis(4500));
+}
+
+#[test]
+fn wait_rejects_bad_values_after_auth() {
+    let fixture = Fixture::running();
+    let relay = &fixture.relay;
+    let route = ROUTES[0];
+    for query in [
+        "wait=0",
+        "wait=9",
+        "wait=08",
+        "wait=+1",
+        "wait=abc",
+        "wait=1&wait=1",
+        "x=1",
+    ] {
+        status(
+            send(
+                relay
+                    .get_query(route.id, query)
+                    .bearer_auth(token(route.receive)),
+            ),
+            400,
+        );
+    }
+    let bare = raw_get(
+        relay,
+        &format!("/v1/mailboxes/{}?", route.id),
+        &token(route.receive),
+    );
+    check_eq!(raw_status(bare), Some(400));
+    status(
+        send(
+            relay
+                .get_query(route.id, "wait=abc")
+                .bearer_auth(token(0xff)),
+        ),
+        401,
+    );
+}
+
+#[test]
+fn route_waiter_cap() {
+    let fixture = Fixture::running();
+    let relay = &fixture.relay;
+    let held: Vec<_> = (0..8).map(|_| hold_wait(relay, ROUTES[0])).collect();
+    thread::sleep(Duration::from_millis(1000));
+    status(wait(relay, ROUTES[0], 1).0, 503);
+    status(wait(relay, ROUTES[2], 1).0, 204);
+    let statuses: Vec<_> = held.into_iter().map(raw_status).collect();
+    check_eq!(statuses, vec![Some(204); 8]);
+    status(wait(relay, ROUTES[0], 1).0, 204);
+}
+
+#[test]
+fn aborted_waiters_release_permits() {
+    let fixture = Fixture::running();
+    let relay = &fixture.relay;
+    let aborted: Vec<_> = (0..8).map(|_| hold_wait(relay, ROUTES[0])).collect();
+    thread::sleep(Duration::from_millis(1000));
+    drop(aborted);
+    thread::sleep(Duration::from_millis(500));
+    let held: Vec<_> = (0..8).map(|_| hold_wait(relay, ROUTES[0])).collect();
+    thread::sleep(Duration::from_millis(1000));
+    status(wait(relay, ROUTES[0], 1).0, 503);
+    let statuses: Vec<_> = held.into_iter().map(raw_status).collect();
+    check_eq!(statuses, vec![Some(204); 8]);
+}
+
+#[test]
+fn global_waiter_cap() {
+    let leak = |value: String| -> &'static str { Box::leak(value.into_boxed_str()) };
+    let mut routes = ROUTES.to_vec();
+    for n in 0..14u8 {
+        routes.push(Route {
+            id: leak(id(5 + usize::from(n))),
+            pair: leak(id(0x13 + usize::from(n / 2))),
+            direction: if n % 2 == 0 {
+                "editor-to-app"
+            } else {
+                "app-to-editor"
+            },
+            send: 1 + n * 2,
+            receive: 2 + n * 2,
+        });
+    }
+    let mut fixture = Fixture::new();
+    fixture.write_config(&fixture.config, &routes);
+    let mut init = fixture.command("init", &fixture.config);
+    let exit = init.wait_exit();
+    assert!(exit.success(), "init failed with {exit}\n{}", init.output());
+    fixture.start_relay();
+    let relay = &fixture.relay;
+    let held: Vec<_> = routes[..8]
+        .iter()
+        .flat_map(|&route| (0..8).map(move |_| route))
+        .map(|route| hold_wait(relay, route))
+        .collect();
+    thread::sleep(Duration::from_millis(1000));
+    let start = Instant::now();
+    status(wait(relay, routes[8], 1).0, 503);
+    status(relay.receive(routes[0]), 204);
+    status(relay.submit(routes[9], &id(1), "still accepted"), 201);
+    check!(start.elapsed() < Duration::from_secs(4));
+    let statuses: Vec<_> = held.into_iter().map(raw_status).collect();
+    check_eq!(statuses, vec![Some(204); 64]);
+    status(wait(relay, routes[8], 1).0, 204);
+}
+
+#[test]
+fn wait_returns_204_when_request_permits_stay_busy() {
+    let fixture = Fixture::running();
+    let relay = &fixture.relay;
+    status(relay.submit(ROUTES[0], &id(99), "queued"), 201);
+    let held: Vec<_> = (0..32)
+        .map(|n| {
+            raw_request(
+                relay,
+                &format!(
+                    "POST /v1/mailboxes/{}/{} HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {}\r\nContent-Type: application/octet-stream\r\nContent-Length: 100\r\n\r\n",
+                    ROUTES[1].id,
+                    id(n),
+                    token(ROUTES[1].send)
+                ),
+            )
+        })
+        .collect();
+    thread::sleep(Duration::from_millis(1000));
+    status(relay.receive(ROUTES[0]), 503);
+    let (response, elapsed) = wait(relay, ROUTES[0], 1);
+    status(response, 204);
+    check!(elapsed >= Duration::from_millis(900));
+    check!(elapsed < Duration::from_millis(3000));
+    drop(held);
+}
+
+#[test]
+fn one_submit_wakes_every_waiter_on_the_route() {
+    let fixture = Fixture::running();
+    let relay = &fixture.relay;
+    let first = hold_wait(relay, ROUTES[0]);
+    let second = hold_wait(relay, ROUTES[0]);
+    thread::sleep(Duration::from_millis(1000));
+    let start = Instant::now();
+    status(relay.submit(ROUTES[0], &id(1), "for both"), 201);
+    let statuses = [raw_status(first), raw_status(second)];
+    check_eq!(statuses, [Some(200), Some(200)]);
+    check!(start.elapsed() < Duration::from_secs(3));
+}
+
+#[track_caller]
+fn latest(response: Response, id: &str, body: &[u8]) {
+    let response = status(response, 200);
+    let actual_id = response
+        .headers()
+        .get("message-id")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    verify(
+        actual_id.as_deref() == Some(id),
+        "message-id",
+        format_args!("observed {actual_id:?}, expected {id}"),
+    );
+    let content = response
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    check_eq!(content.as_deref(), Some("application/octet-stream"));
+    check_eq!(response.bytes().unwrap().to_vec(), body.to_vec());
+}
+
+#[test]
+fn latest_slot_replaces_one_envelope_per_route() {
+    let fixture = Fixture::running();
+    let relay = &fixture.relay;
+    let [route, reverse, _, _] = ROUTES;
+    let put = |message: Option<&str>, body: Vec<u8>, bearer: &str| {
+        send(
+            relay
+                .latest_put(route.id, message, body)
+                .bearer_auth(bearer),
+        )
+    };
+    let get = |bearer: &str| send(relay.latest_get(route.id).bearer_auth(bearer));
+    status(get(&token(route.receive)), 204);
+    status(
+        put(Some(&id(1)), b"first\0".to_vec(), &token(route.send)),
+        204,
+    );
+    latest(get(&token(route.receive)), &id(1), b"first\0");
+    status(
+        put(Some(&id(2)), b"second".to_vec(), &token(route.send)),
+        204,
+    );
+    latest(get(&token(route.receive)), &id(2), b"second");
+    status(relay.receive(route), 204);
+    status(
+        send(
+            relay
+                .latest_get(reverse.id)
+                .bearer_auth(token(reverse.receive)),
+        ),
+        204,
+    );
+
+    status(put(Some(&id(3)), b"x".to_vec(), &token(route.receive)), 401);
+    status(put(Some(&id(3)), b"x".to_vec(), &token(reverse.send)), 401);
+    status(
+        send(relay.latest_put(route.id, Some(&id(3)), b"x".to_vec())),
+        401,
+    );
+    status(get(&token(route.send)), 401);
+    status(send(relay.latest_get(route.id)), 401);
+    status(
+        send(relay.latest_get(&id(0)).bearer_auth(token(route.receive))),
+        401,
+    );
+    status(put(None, b"x".to_vec(), &token(route.send)), 400);
+    status(put(Some("XYZ"), b"x".to_vec(), &token(route.send)), 400);
+    status(
+        put(
+            Some(&id(3).to_uppercase().replace('0', "A")),
+            b"x".to_vec(),
+            &token(route.send),
+        ),
+        400,
+    );
+    status(put(Some(&id(3)), Vec::new(), &token(route.send)), 400);
+    status(
+        send(
+            relay
+                .latest_put(route.id, Some(&id(3)), b"x".to_vec())
+                .header("message-id", id(5))
+                .bearer_auth(token(route.send)),
+        ),
+        400,
+    );
+    status(
+        put(
+            Some(&id(3)),
+            vec![0; MAX_MESSAGE_BYTES + 1],
+            &token(route.send),
+        ),
+        413,
+    );
+    status(
+        send(
+            relay
+                .client
+                .put(relay.latest_url(route.id))
+                .header(CONTENT_TYPE, "text/plain")
+                .header("message-id", id(3))
+                .body("x")
+                .bearer_auth(token(route.send)),
+        ),
+        415,
+    );
+    status(
+        send(
+            relay
+                .client
+                .put(relay.latest_url(route.id))
+                .header("message-id", id(3))
+                .body("x")
+                .bearer_auth(token(route.send)),
+        ),
+        415,
+    );
+    status(
+        send(
+            relay
+                .client
+                .delete(relay.latest_url(route.id))
+                .bearer_auth(token(route.send)),
+        ),
+        405,
+    );
+    latest(get(&token(route.receive)), &id(2), b"second");
+    let exact = vec![0x5a; MAX_MESSAGE_BYTES];
+    status(put(Some(&id(4)), exact.clone(), &token(route.send)), 204);
+    latest(get(&token(route.receive)), &id(4), &exact);
+    check!(
+        fixture
+            .redis_keys()
+            .iter()
+            .any(|key| key == format!("straps-relay:v1:latest:{}", route.id).as_bytes())
+    );
+}
+
+#[test]
+fn stalled_latest_upload_times_out() {
+    use std::io::Read as _;
+    let fixture = Fixture::running();
+    let route = ROUTES[0];
+    let mut stream = raw_request(
+        &fixture.relay,
+        &format!(
+            "PUT /v1/mailboxes/{}/latest HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {}\r\nMessage-Id: {}\r\nContent-Type: application/octet-stream\r\nContent-Length: 100\r\n\r\n",
+            route.id,
+            token(route.send),
+            id(1)
+        ),
+    );
+    let mut head = [0u8; 12];
+    stream.read_exact(&mut head).unwrap();
+    check_eq!(&head[9..12], b"408");
 }
