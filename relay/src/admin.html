@@ -21,14 +21,16 @@
       </section>
       <section>
         <h2>Approve a pair</h2>
-        <label for="routes">Paste the two relay route records (JSON array), or open an approval link from the Straps app to review them. Never paste client pairing files, bearer tokens, or encryption keys.</label><br>
-        <textarea id="routes" rows="5" cols="26" maxlength="4096" spellcheck="false" autocapitalize="off" autocomplete="off"></textarea><br>
-        <button id="review" type="button">Review routes</button>
+        <div id="paste">
+          <label for="routes">Paste the two relay route records (JSON array), or open an approval link from the Straps app to review them. Never paste client pairing files, bearer tokens, or encryption keys.</label><br>
+          <textarea id="routes" rows="5" cols="26" maxlength="4096" spellcheck="false" autocapitalize="off" autocomplete="off"></textarea><br>
+          <button id="review" type="button">Review routes</button>
+        </div>
         <section id="confirmation" hidden>
           <h3>Review both routes</h3>
-          <p>Type the check value as shown in the Straps app, or in the <code>check</code> field of your <code>provision</code> output; never from a message. The pair ID stays hidden and approval stays disabled until the value matches these routes.</p>
+          <p>Paste the check value that <strong>Approve on relay</strong> in the Straps app copied, or type it as shown in the app or in the <code>check</code> field of your <code>provision</code> output; never from a message. The pair ID stays hidden and approval stays disabled until the value matches these routes.</p>
           <label for="check">Check value</label><br>
-          <input id="check" type="text" maxlength="20" size="16" autocomplete="off" autocapitalize="characters" spellcheck="false">
+          <input id="check" type="text" maxlength="20" size="16" placeholder="XXXX-XXXX-XXXX" autocomplete="off" autocapitalize="characters" spellcheck="false">
           <div id="records"></div>
           <button id="approve" type="button">Approve these two routes with passkey</button>
           <button id="cancel" type="button">Cancel review</button>

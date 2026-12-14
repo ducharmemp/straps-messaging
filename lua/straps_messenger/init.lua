@@ -294,7 +294,7 @@ local function register_app_tools()
   for name, tool in pairs(app_tools) do
     if not registry.get('tool.' .. name) then
       local entry = registry.define({
-        name = 'tool.' .. name, kind = 'tool', doc = tool.doc, write = true,
+        name = 'tool.' .. name, kind = 'tool', capability = 'agent_tool', doc = tool.doc, write = true,
         input_schema = { type = 'object', properties = tool.properties, required = tool.required, additionalProperties = false },
         source = "return function(input, ctx) return require('straps_messenger')." .. name .. '(input, ctx) end',
       }, { scope = 'global' })
@@ -322,7 +322,7 @@ function M.setup(opts)
     assert(not existing or (registered_tool and existing.identity == registered_tool.identity),
       'tool.messenger_draft already exists; refusing to replace registry permissions')
     if not existing then registered_tool = registry.define({
-      name = 'tool.messenger_draft', kind = 'tool',
+      name = 'tool.messenger_draft', kind = 'tool', capability = 'agent_tool',
       doc = 'Open a message draft for a human. Does not send or run a helper.',
       input_schema = { type = 'object', properties = { text = { type = 'string' }, reply_to = { type = 'string' } }, required = { 'text' }, additionalProperties = false },
       source = tool_source,

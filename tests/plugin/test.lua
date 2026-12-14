@@ -189,7 +189,7 @@ package.loaded['straps.registry'] = {
   end,
 }
 messenger.setup({ helper = helper, state = state, agent_drafts = true })
-check(definition.name == 'tool.messenger_draft' and definition.capability == nil, 'tool retains unknown-tool permission classification')
+check(definition.name == 'tool.messenger_draft' and definition.capability == 'agent_tool', 'tool declares unknown-tool permission classification')
 local before = #calls()
 local result = assert(load(definition.source))()({ text = 'agent draft' })
 check(result:find('No message was sent.', 1, true) ~= nil and #calls() == before, 'agent draft never calls helper')

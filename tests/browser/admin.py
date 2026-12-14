@@ -20,6 +20,7 @@ CREDENTIAL = Path("/root/test-approver.json")
 DIRECTIONS = ["editor-to-app", "app-to-editor"]
 CROCKFORD = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
 HIDDEN = "hidden until the check value matches"
+LOADED = "Routes loaded from the approval link. Paste the check value the Straps app copied, or type it from the app."
 
 
 def token(n):
@@ -98,6 +99,7 @@ def review(page, n, typed=None):
     records = routes(n)
     page.locator("#routes").fill(json.dumps(records[::-1]))
     page.locator("#review").click()
+    expect(page.locator("#status")).to_have_text("Paste or type the check value, then review both routes below.")
     confirm(page, records, typed)
 
 
@@ -122,6 +124,7 @@ def rejected_links(page):
         page.goto(ORIGIN + "/admin/" + fragment)
         expect(page.locator("#status")).to_have_text("The approval link is malformed. Select Approve on relay in the Straps app again.")
         expect(page.locator("#confirmation")).to_be_hidden()
+        expect(page.locator("#paste")).to_be_visible()
         assert page.locator("#routes").input_value() == ""
         assert "#" not in page.evaluate("location.href"), fragment
     page.goto("about:blank")
@@ -135,6 +138,11 @@ def approval_link(page, status):
     response = page.goto(ORIGIN + "/admin/" + link(records))
     assert response.headers["cross-origin-opener-policy"] == "same-origin"
     assert "#" not in page.evaluate("location.href")
+    expect(page.locator("#status")).to_have_text(LOADED)
+    expect(page.locator("#paste")).to_be_hidden()
+    expect(page.locator("#check")).to_be_focused()
+    expect(page.locator("#check")).to_have_value("")
+    expect(page.locator("#check")).to_have_attribute("placeholder", "XXXX-XXXX-XXXX")
     expect(page.locator("#confirmation")).to_be_visible()
     assert page.locator("#routes").input_value() == ""
     assert records[0]["pair"] not in page.locator("main").text_content()
@@ -151,15 +159,20 @@ def approval_link(page, status):
         assert [record["pair"] for record in shown(page)] == [HIDDEN, HIDDEN]
         assert records[0]["pair"] not in page.locator("main").text_content()
     page.evaluate(f"location.hash = {json.dumps(link(routes(48)))}")
-    expect(page.locator("#status")).to_have_text("Routes filled in from the link. Type the check value from the Straps app.")
+    expect(page.locator("#status")).to_have_text(LOADED)
+    expect(page.locator("#paste")).to_be_hidden()
+    expect(page.locator("#check")).to_be_focused()
+    expect(page.locator("#check")).to_have_value("")
     assert "#" not in page.evaluate("location.href")
     confirm(page, routes(48))
     page.locator("#cancel").click()
     expect(page.locator("#confirmation")).to_be_hidden()
+    expect(page.locator("#paste")).to_be_visible()
     page.evaluate(f"location.hash = {json.dumps(link(records))}")
     confirm(page, records)
     page.locator("#approve").click()
     expect(status).to_have_text("Approved pair " + records[0]["pair"] + ".")
+    expect(page.locator("#paste")).to_be_visible()
     assert request(40)[0] == 204
     conflict = [dict(record, id=f"{0xc0 + i:032x}") for i, record in enumerate(records)]
     page.goto("about:blank")
@@ -170,6 +183,7 @@ def approval_link(page, status):
     assert refused.value.status == 409
     expect(status).to_have_text(re.compile(r"^Approval did not complete and the review was cleared\. The relay refused these routes"))
     expect(page.locator("#confirmation")).to_be_hidden()
+    expect(page.locator("#paste")).to_be_visible()
     assert request(40)[0] == 204
     rejected_links(page)
 

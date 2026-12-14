@@ -14,6 +14,7 @@ function resetReview() {
   expected = null;
   checked = false;
   el("confirmation").hidden = true;
+  el("paste").hidden = false;
   el("records").replaceChildren();
   el("check").value = "";
   el("approve").disabled = true;
@@ -49,7 +50,9 @@ function prefill() {
     parseRoutes(input);
     el("routes").value = "";
     showReview(input);
-    el("status").textContent = "Routes filled in from the link. Type the check value from the Straps app.";
+    el("paste").hidden = true;
+    el("status").textContent = "Routes loaded from the approval link. Paste the check value the Straps app copied, or type it from the app.";
+    el("check").focus();
   } catch {
     el("routes").value = "";
     el("status").textContent = "The approval link is malformed. Select Approve on relay in the Straps app again.";
@@ -141,7 +144,7 @@ function showReview(input) {
     reviewed = JSON.stringify(routes);
     const current = reviewed;
     approvalCheck(current).then(value => { if (reviewed === current) expected = value; });
-    el("status").textContent = "Type the check value, then review both routes below.";
+    el("status").textContent = "Paste or type the check value, then review both routes below.";
     el("confirmation").hidden = false;
   } catch {
     el("status").textContent = "Expected exactly two matching relay routes with distinct token digests.";
