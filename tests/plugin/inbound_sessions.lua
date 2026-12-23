@@ -266,18 +266,13 @@ settle()
 check(noted('Alpha renamed not delivered (context transaction fault)') == 1, 'a stranded phone entry is reported once')
 steering.stranded_phone = stranded
 
-local contextual = loop.contextual_enabled
-loop.contextual_enabled = function() return true end
-local refused = to_sync()
-check(#input(refused).sessions == 0, 'contextual mode sends an empty session list')
-check(messenger.status() == 'refused', 'status refused under contextual mode')
-finish(refused, sync_output({ undeliverable = { { record = record(10, alpha_thread), reason = 'unlisted' } } }))
+local before_unlisted = noted('not delivered (session not open)')
+finish(to_sync(), sync_output({ undeliverable = { { record = record(10, alpha_thread), reason = 'unlisted' } } }))
 settle()
-check(noted('not delivered (contextual authorization mode)') == 1, 'unlisted records name contextual mode')
+check(noted('not delivered (session not open)') == before_unlisted + 1, 'unlisted records say that the session is not open')
 finish(to_sync(), sync_output({ undeliverable = { { record = record(16, nil), reason = 'clock' } } }))
 settle()
 check(noted('Phone message for an unknown session not delivered') == 1, 'an undeliverable record without thread_id names an unknown session')
-loop.contextual_enabled = contextual
 
 local slot = to_sync()
 finish(slot, sync_output({ slot = 'unsupported' }))

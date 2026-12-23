@@ -276,11 +276,6 @@ inbound_sessions (boolean, default false; straps-suite sets true)
         without a final answer waits for the next send, as typed steering
         does. Neovim notifies when that happens.
 
-        Contextual authorization mode (|straps-contextual-authorization|)
-        refuses phone messages: while it is on, this Neovim lists no sessions.
-        Sessions from other Neovims that share the state directory stay
-        listed.
-
         Each `sync` takes the helper's lock once; a watch cycle runs `sync`
         again while the helper reports more records to deliver, for at most 16
         `sync` calls per cycle. A `sync` that publishes the session list holds
@@ -329,10 +324,10 @@ inbound_sessions (boolean, default false; straps-suite sets true)
 
         `require('straps_messenger').status()` returns the first of these
         that holds: `off` (option off), `helper_too_old` (the helper has no
-        `sync` command), `unpaired`, `refused` (contextual authorization
-        mode), `relay_unsupported` (the relay cannot store a session list),
-        `watch_unsupported` (Neovim polls every 60 seconds), `retrying`
-        (the session list or watch is failing), or `running`.
+        `sync` command), `unpaired`, `relay_unsupported` (the relay cannot
+        store a session list), `watch_unsupported` (Neovim polls every 60
+        seconds), `retrying` (the session list or watch is failing), or
+        `running`.
 
 Example: >lua
     require('straps_messenger').setup({
@@ -563,19 +558,13 @@ https://github.com/ducharmemp/straps-messaging/blob/main/PROTOCOL.md
         - "session not open": the session is closed, or it is open but left
           off the list (see "Sessions left off the phone because 64 more
           recently focused sessions are listed: ..."). Open the session's
-          transcript, or close other sessions; later messages reach it. The
-          Neovim that runs `sync` first reports this reason, so whether it
-          reads "session not open" or "contextual authorization mode" depends
-          on that Neovim's mode, not on the mode of the Neovim that held the
-          session.
+          transcript, or close other sessions; later messages reach it.
         - "session cut by the 64-session cap": close sessions in other
           Neovims that share the state directory.
-        - "contextual authorization mode": Straps refuses phone messages
-          while |straps-contextual-authorization| is on.
         - "context transaction fault": the session needs reconciliation
           and refuses every start; open a new session.
-        - "a context operation is active" or "a replay operation is
-          active": send the message again after the operation ends.
+        - "a context operation is active": send the message again after the
+          operation ends.
         - "session stopped before the message could steer it": you stopped
           or closed the session while it waited for |:StrapsSendNow|.
         - "empty message": the text held no non-space character.

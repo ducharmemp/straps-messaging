@@ -436,12 +436,6 @@ local function stop_watch()
   set_status('off')
 end
 
-local function contextual_mode()
-  local human_ok, human = pcall(require, 'straps.contextual_human')
-  local loop_ok, loop = pcall(require, 'straps.loop')
-  return (human_ok and human.installed()) or (loop_ok and loop.contextual_enabled()) or false
-end
-
 local function state_exists(settings)
   return vim.uv.fs_stat(settings.state .. '/state.json') ~= nil
 end
@@ -500,7 +494,6 @@ local function report_change(key, bufs, message)
 end
 
 local function listed_sessions()
-  if contextual_mode() then return {} end
   local seen, list, duplicates, excluded = {}, {}, {}, {}
   for _, buf in ipairs(top_sessions()) do
     local id = thread_id(buf)
@@ -546,11 +539,10 @@ local reasons = {
   cut = 'session cut by the 64-session cap',
   fault = 'context transaction fault',
   context = 'a context operation is active',
-  replay = 'a replay operation is active',
+  unlisted = 'session not open',
 }
 
 local function reason_text(reason)
-  if reason == 'unlisted' then return contextual_mode() and 'contextual authorization mode' or 'session not open' end
   return reasons[reason] or tostring(reason)
 end
 
@@ -879,7 +871,6 @@ function M.status()
   if not config or not config.inbound_sessions then return 'off' end
   if inbound.too_old then return 'helper_too_old' end
   if inbound.state ~= 'active' then return 'unpaired' end
-  if contextual_mode() then return 'refused' end
   if inbound.slot == 'unsupported' then return 'relay_unsupported' end
   if watch.status == 'unsupported' then return 'watch_unsupported' end
   if inbound.slot == 'retrying' or watch.status == 'retrying' then return 'retrying' end
