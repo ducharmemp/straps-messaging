@@ -167,7 +167,7 @@ local system = vim.system
 local timeouts = {}
 vim.system = function(argv, opts, on_exit)
   timeouts[argv[4]] = opts.timeout
-  if argv[4] == 'receive' then opts.timeout = 500 end
+  if argv[4] == 'receive' then opts.timeout = 3000 end
   return system(argv, opts, on_exit)
 end
 local first_call = #calls() + 1
@@ -277,7 +277,7 @@ watching({ 'ready' }, { 'empty' })
 wait_for(function() return calls_of('wait') == 2 end)
 check(#arrivals() == 0, 'an empty page after a ready reports no messages')
 unwatch()
-messenger._timing.retry_ms = 600
+messenger._timing.retry_ms = 2000
 watching({ 'ready', 'ready' }, { 'page', 'page' })
 wait_for(function() return calls_of('receive') == 2 end)
 vim.wait(300)

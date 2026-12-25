@@ -1602,6 +1602,124 @@ fn sync_routes_by_instance() {
     );
 }
 
+#[test]
+fn mirror_routes_beyond_roster() {
+    let mut e = editor();
+    let sessions: Vec<_> = (1..=65)
+        .map(|n| serde_json::json!({"thread_id":thread(n),"title":"title"}))
+        .collect();
+    let question = thread(99);
+    let input = serde_json::json!({
+        "instance":instance(1),"pid":own_pid(),"mirror":true,
+        "sessions":sessions,"waiting":[question]
+    });
+    let report = e.sync_with(input.clone(), NOW, &no_stat).unwrap();
+    check("mirror-cut", report["cut"] == serde_json::json!([thread(65)]));
+    let roster = e.roster().sessions;
+    check(
+        "mirror-roster",
+        roster.len() == 64 && roster.iter().all(|s| s.thread_id != thread(65)),
+    );
+    e.push(
+        &thread(101),
+        &session_payload("chat", &thread(65), 1, NOW, None),
+    );
+    e.push(
+        &thread(102),
+        &session_payload("STRAPS-ANSWER/1 {}", &thread(65), 2, NOW, Some(&question)),
+    );
+    e.push(
+        &thread(103),
+        &session_payload("legacy", &thread(65), 3, NOW, Some(&question)),
+    );
+    e.receive();
+    let other = e.sync(&instance(2), &[thread(65)], &[], NOW);
+    check(
+        "mirror-other",
+        ids(&other, "deliver").is_empty() && ids(&other, "undeliverable").is_empty(),
+    );
+    let owner = e.sync_with(input, NOW, &no_stat).unwrap();
+    check(
+        "mirror-deliver",
+        ids(&owner, "deliver") == [thread(101), thread(102)],
+    );
+    check(
+        "mirror-waiting",
+        e.delivery_state(&thread(103)) == Some(DeliveryState::New),
+    );
+    check(
+        "mirror-legacy",
+        reply(&e.store, &mut e.state, &question).unwrap()["id"] == thread(103),
+    );
+}
+
+#[test]
+fn mirror_decision_cannot_answer_legacy_question() {
+    let mut e = editor();
+    let question = thread(99);
+    e.push(
+        &thread(102),
+        &session_payload("STRAPS-ANSWER/1 {}", &thread(65), 1, NOW, Some(&question)),
+    );
+    e.receive();
+    check(
+        "mirror-reserved",
+        reply(&e.store, &mut e.state, &question).unwrap().is_null(),
+    );
+    let other = e.sync(&instance(2), &[thread(1)], &[], NOW);
+    check(
+        "mirror-unlisted",
+        other["undeliverable"][0]["reason"] == "unlisted" && ids(&other, "deliver").is_empty(),
+    );
+}
+
+#[test]
+fn mirror_retry_skips_manual_drafts() {
+    let mut e = editor();
+    let bytes = serde_json::to_vec(&serde_json::json!({
+        "text":"STRAPS/1 {}","from":"session","thread_id":thread(2)
+    }))
+    .unwrap();
+    let pairing = &e.state.pairing;
+    check(
+        "mirror-tracked",
+        send_input(&bytes, "send-tracked", pairing).is_err(),
+    );
+    check(
+        "mirror-draft",
+        send_input(br#"{"text":"manual"}"#, "send-mirror", pairing).is_err(),
+    );
+    let event = send_input(&bytes, "send-mirror", pairing).unwrap();
+    let draft = send_input(br#"{"text":"manual"}"#, "send-tracked", pairing).unwrap();
+    reserve(&e.store, &mut e.state, &draft, NOW).unwrap();
+    let manual = e.state.pending[0].id.clone();
+    e.fake.fail_put = true;
+    for _ in 0..2 {
+        let i = reserve(&e.store, &mut e.state, &event, NOW).unwrap();
+        let status = send_tracked(&e.store, &mut e.state, &mut e.fake, i).unwrap();
+        check("mirror-queued", status["status"] == "queued");
+    }
+    check("mirror-order", e.fake.puts.len() == 1);
+    e.state = e.store.load().unwrap();
+    let events: Vec<_> = e.state.pending[1..]
+        .iter()
+        .map(|p| (p.id.clone(), p.envelope.clone()))
+        .collect();
+    e.fake.fail_put = false;
+    retry_mirror(&e.store, &mut e.state, &mut e.fake).unwrap();
+    check("mirror-retry", e.fake.puts[1..] == events);
+    let pending = e.store.load().unwrap().pending;
+    check(
+        "mirror-isolated",
+        pending.len() == 1 && pending[0].id == manual,
+    );
+    let i = reserve(&e.store, &mut e.state, &event, NOW).unwrap();
+    let status = send_tracked(&e.store, &mut e.state, &mut e.fake, i).unwrap();
+    check(
+        "mirror-sent",
+        status["status"] == "sent" && status["id"] == e.fake.puts[3].0,
+    );
+}
 fn dead_pid() -> i32 {
     let mut child = Command::new("true").spawn().unwrap();
     let pid = child.id() as i32;
@@ -2674,6 +2792,7 @@ fn pending_does_not_prune_inbox() {
         e.state.pending.push(Pending {
             id: format!("{n:032x}"),
             envelope: "e".repeat(16_500),
+            mirror: false,
         });
     }
     e.store.save(&e.state).unwrap();

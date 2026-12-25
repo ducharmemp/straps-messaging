@@ -10,10 +10,10 @@ def run(script, invert=None):
         env = dict(os.environ, XDG_STATE_HOME=home, XDG_DATA_HOME=home)
         env['MESSENGER_INVERT'] = '' if invert is None else str(invert)
         command = ['nvim', '--headless', '-u', 'NONE', '-l', str(script)]
-        return subprocess.run(command, env=env, capture_output=True, text=True, timeout=60)
+        return subprocess.run(command, env=env, capture_output=True, text=True, timeout=180)
 
 
-for name in ('test.lua', 'agent_messages.lua', 'inbound_sessions.lua'):
+for name in ('test.lua', 'agent_messages.lua', 'inbound_sessions.lua', 'session_sync.lua'):
     script = pathlib.Path(__file__).resolve().with_name(name)
     result = run(script)
     print(name, result.stdout + result.stderr, end='', flush=True)

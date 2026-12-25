@@ -44,6 +44,8 @@ const RETRY_MAX_MS: u64 = 15 * 60 * 1000;
 struct Pending {
     id: String,
     envelope: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    mirror: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -106,6 +108,8 @@ struct Instance {
     )]
     start: Option<u64>,
     sessions: Vec<Session>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    mirror: bool,
 }
 
 fn is_zero(value: &u64) -> bool {
@@ -181,7 +185,7 @@ impl State {
             || self
                 .instances
                 .iter()
-                .any(|i| i.sessions.len() > MAX_SESSIONS)
+                .any(|i| !i.mirror && i.sessions.len() > MAX_SESSIONS)
         {
             return Err("state exceeds count bound".into());
         }
@@ -530,6 +534,9 @@ fn session_message(payload: &Payload) -> bool {
     payload.thread_id.is_some() && payload.from.is_none()
 }
 
+fn mirror_event(payload: &Payload) -> bool {
+    payload.from.is_some() && payload.thread_id.is_some() && payload.text.starts_with("STRAPS/1 ")
+}
 fn send_input(bytes: &[u8], cmd: &str, pairing: &Pairing) -> Result<Payload> {
     let input: SendInput = serde_json::from_slice(bytes)?;
     let payload = Payload {
@@ -540,6 +547,16 @@ fn send_input(bytes: &[u8], cmd: &str, pairing: &Pairing) -> Result<Payload> {
         seq: None,
         sent_at: None,
     };
+    if cmd == "send-mirror" {
+        if pairing.role != "editor" || !mirror_event(&payload) {
+            return Err("send-mirror requires an editor v3 STRAPS/1 event".into());
+        }
+        payload.validate()?;
+        return Ok(payload);
+    }
+    if mirror_event(&payload) {
+        return Err("STRAPS/1 events require send-mirror".into());
+    }
     if session_message(&payload) {
         if pairing.role != "app" {
             return Err("thread_id without from requires the app role".into());
@@ -580,7 +597,11 @@ fn reserve(store: &Store, state: &mut State, payload: &Payload, now_ms: u64) -> 
         &state.pairing.context(&id, true),
         &payload,
     )?;
-    state.pending.push(Pending { id, envelope });
+    state.pending.push(Pending {
+        id,
+        envelope,
+        mirror: mirror_event(&payload),
+    });
     store.save(state)?;
     Ok(state.pending.len() - 1)
 }
@@ -592,6 +613,10 @@ fn submit(
     index: usize,
 ) -> Result<String> {
     relay.put(&state.pending[index])?;
+    remove_sent(store, state, index)
+}
+
+fn remove_sent(store: &Store, state: &mut State, index: usize) -> Result<String> {
     let sent = state.pending.remove(index);
     store.save(state)?;
     Ok(sent.id)
@@ -604,13 +629,33 @@ fn retry(store: &Store, state: &mut State, relay: &mut impl Relay) -> Result<()>
     Ok(())
 }
 
+fn retry_mirror(store: &Store, state: &mut State, relay: &mut impl Relay) -> Result<()> {
+    let mut index = 0;
+    while index < state.pending.len() {
+        if state.pending[index].mirror {
+            submit(store, state, relay, index)?;
+        } else {
+            index += 1;
+        }
+    }
+    Ok(())
+}
 fn send_tracked(
     store: &Store,
     state: &mut State,
     relay: &mut impl Relay,
     index: usize,
 ) -> Result<serde_json::Value> {
-    let id = submit(store, state, relay, index)?;
+    let id = if state.pending[index].mirror {
+        if state.pending[..index].iter().any(|p| p.mirror)
+            || relay.put(&state.pending[index]).is_err()
+        {
+            return Ok(serde_json::json!({"status":"queued","id":state.pending[index].id}));
+        }
+        remove_sent(store, state, index)?
+    } else {
+        submit(store, state, relay, index)?
+    };
     Ok(serde_json::json!({"status":"sent","id":id}))
 }
 fn receive(store: &Store, state: &mut State, relay: &mut impl Relay) -> Result<serde_json::Value> {
@@ -780,9 +825,15 @@ impl Message {
     }
 }
 
+fn legacy_reply_id(message: &Message) -> Option<&str> {
+    message
+        .reply_to
+        .as_deref()
+        .filter(|_| !message.text.starts_with("STRAPS-ANSWER/1 "))
+}
 fn reply(store: &Store, state: &mut State, id: &str) -> Result<serde_json::Value> {
     let Some(message) = state.inbox.iter().find(|m| {
-        m.reply_to.as_deref() == Some(id)
+        legacy_reply_id(m) == Some(id)
             && state
                 .deliveries
                 .get(&m.id)
@@ -823,6 +874,8 @@ struct SyncInput {
     waiting: Vec<String>,
     #[serde(default)]
     leave: bool,
+    #[serde(default)]
+    mirror: bool,
 }
 
 fn start_time(stat: &str) -> Option<u64> {
@@ -884,8 +937,10 @@ fn merge(instances: &[Instance]) -> Merge {
             if !seen.insert(session.thread_id.clone()) {
                 continue;
             }
-            if kept.len() < MAX_SESSIONS {
+            if instance.mirror || kept.len() < MAX_SESSIONS {
                 owners.insert(session.thread_id.clone(), index);
+            }
+            if kept.len() < MAX_SESSIONS {
                 kept.push(RosterSession {
                     thread_id: session.thread_id.clone(),
                     from: session.title.clone(),
@@ -917,7 +972,7 @@ fn sync(
     if !valid_hex(&input.instance, 32) {
         return Err("sync instance must be 32 lowercase hexadecimal characters".into());
     }
-    if input.sessions.len() > MAX_SESSIONS || input.waiting.len() > MAX_SESSIONS {
+    if (!input.mirror && input.sessions.len() > MAX_SESSIONS) || input.waiting.len() > MAX_SESSIONS {
         return Err(format!(
             "sync accepts at most {MAX_SESSIONS} sessions and {MAX_SESSIONS} waiting IDs"
         )
@@ -972,6 +1027,7 @@ fn sync(
         }
         instance.id = input.instance.clone();
         instance.pid = pid;
+        instance.mirror = input.mirror;
         instance.sessions = sessions;
     } else {
         if instances.len() >= MAX_INSTANCES {
@@ -985,6 +1041,7 @@ fn sync(
             pid,
             start,
             sessions,
+            mirror: input.mirror,
         });
     }
     let mut changed = instances != state.instances;
@@ -1014,11 +1071,6 @@ fn sync(
         return Ok(output);
     }
     let waiting: HashSet<&str> = input.waiting.iter().map(String::as_str).collect();
-    let listed: HashSet<&String> = state
-        .instances
-        .iter()
-        .flat_map(|i| i.sessions.iter().map(|s| &s.thread_id))
-        .collect();
     let mut deliver = Vec::new();
     let mut undeliverable = Vec::new();
     let mut more = false;
@@ -1028,22 +1080,19 @@ fn sync(
             continue;
         };
         if delivery.state != DeliveryState::New
-            || message
-                .reply_to
-                .as_deref()
-                .is_some_and(|id| waiting.contains(id))
+            || legacy_reply_id(message).is_some_and(|id| waiting.contains(id))
         {
             continue;
         }
         let thread = message.thread_id.as_ref().ok_or("invalid saved delivery")?;
         let reason = if now_ms.abs_diff(delivery.sent_at) > CLOCK_WINDOW_MS {
             Some("clock")
-        } else if !listed.contains(thread) {
-            Some("unlisted")
+        } else if merged.owners.contains_key(thread) {
+            None
         } else if merged.cut.contains(thread) {
             Some("cut")
         } else {
-            None
+            Some("unlisted")
         };
         let mine = merged.owners.get(thread).copied() == caller && caller.is_some();
         if reason.is_none() && !mine {
@@ -1191,7 +1240,7 @@ fn inbox_offset(value: &str) -> Result<usize> {
 }
 fn run(args: &[String]) -> Result<serde_json::Value> {
     if args.len() < 3 || args[0] != "--state" {
-        return Err("usage: straps-message-client --state DIR init|send|send-tracked|retry|receive|sync|wait|inbox [OFFSET]|reply ID|provision ORIGIN LISTEN|pair ORIGIN LABEL".into());
+        return Err("usage: straps-message-client --state DIR init|send|send-tracked|send-mirror|retry|retry-mirror|receive|sync|wait|inbox [OFFSET]|reply ID|provision ORIGIN LISTEN|pair ORIGIN LABEL".into());
     }
     if args[2] == "provision" && args.len() == 5 {
         return provision(&args[3], &args[4]);
@@ -1231,7 +1280,8 @@ fn run(args: &[String]) -> Result<serde_json::Value> {
             return Err("reply requires one 32-character lowercase hexadecimal ID".into());
         }
         (
-            "init" | "send" | "send-tracked" | "retry" | "receive" | "sync" | "wait" | "inbox",
+            "init" | "send" | "send-tracked" | "send-mirror" | "retry" | "retry-mirror" | "receive"
+            | "sync" | "wait" | "inbox",
             [],
         ) => 0,
         (_, []) => return Err("unknown command".into()),
@@ -1241,13 +1291,16 @@ fn run(args: &[String]) -> Result<serde_json::Value> {
         let ready = Http::new(&load_pairing(Path::new(&args[1]))?)?.wait()?;
         return Ok(serde_json::json!({"status": if ready { "ready" } else { "empty" }}));
     }
-    let bytes = if matches!(cmd, "init" | "send" | "send-tracked" | "retry" | "sync") {
+    let bytes = if matches!(
+        cmd,
+        "init" | "send" | "send-tracked" | "send-mirror" | "retry" | "retry-mirror" | "sync"
+    ) {
         input()?
     } else {
         Vec::new()
     };
-    if args[2] == "retry" && !bytes.is_empty() {
-        return Err("retry requires empty stdin".into());
+    if matches!(cmd, "retry" | "retry-mirror") && !bytes.is_empty() {
+        return Err(format!("{cmd} requires empty stdin").into());
     }
     let store = Store::open(Path::new(&args[1]))?;
     if args[2] == "init" {
@@ -1267,16 +1320,20 @@ fn run(args: &[String]) -> Result<serde_json::Value> {
             sync(&store, &mut state, &mut http, &bytes, now_ms()?, &proc_stat)
         }
         _ => {
-            if matches!(cmd, "send" | "send-tracked") {
+            if matches!(cmd, "send" | "send-tracked" | "send-mirror") {
                 let payload = send_input(&bytes, cmd, &state.pairing)?;
                 let index = reserve(&store, &mut state, &payload, now_ms()?)?;
-                if cmd == "send-tracked" {
+                if cmd != "send" {
                     let mut http = Http::new(&state.pairing)?;
                     return send_tracked(&store, &mut state, &mut http, index);
                 }
             }
             let mut http = Http::new(&state.pairing)?;
-            retry(&store, &mut state, &mut http)?;
+            if cmd == "retry-mirror" {
+                retry_mirror(&store, &mut state, &mut http)?;
+            } else {
+                retry(&store, &mut state, &mut http)?;
+            }
             Ok(serde_json::json!({"status":"sent","pending":state.pending.len()}))
         }
     }

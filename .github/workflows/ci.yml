@@ -1,0 +1,57 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  NIXPKGS_REF: github:NixOS/nixpkgs/332be32d7d0c4a8958a51915e145e99171b16107
+
+jobs:
+  extension:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: ducharmemp/straps
+          ref: 0661ca84d55e30cc49cc1b3edf868ccc88cd671e
+          path: .straps
+      - uses: cachix/install-nix-action@v31
+      - name: Run extension specs
+        env:
+          STRAPS_ROOT: ${{ github.workspace }}/.straps
+        run: nix shell "$NIXPKGS_REF#python3" "$NIXPKGS_REF#neovim" -c python3 tests/plugin/run.py
+
+  helper:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: cachix/install-nix-action@v31
+      - name: Build the helper and run its tests
+        run: nix build .#straps-message-client --no-link --print-build-logs
+
+  relay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: cachix/install-nix-action@v31
+      - name: Build the relay and run its tests
+        run: nix build .#default --no-link --print-build-logs
+
+  nixos:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: cachix/install-nix-action@v31
+      - name: Run NixOS checks
+        run: nix flake check --print-build-logs
