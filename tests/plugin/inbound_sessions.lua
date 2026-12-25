@@ -127,6 +127,18 @@ local function inbound_autocmds(event)
   return #vim.api.nvim_get_autocmds({ group = 'straps_messenger.inbound', event = event })
 end
 
+local function check_removed_tools()
+  for _, name in ipairs({ 'ask_app', 'message_app', 'messenger_draft' }) do
+    check(registry.get('tool.' .. name) == nil, 'setup leaves tool.' .. name .. ' unregistered')
+  end
+  check(messenger.agent_draft == nil and messenger.ask_app == nil and messenger.message_app == nil, 'no Lua agent messaging exports')
+end
+messenger.setup()
+check_removed_tools()
+for _ = 1, 2 do
+  setup({ agent_drafts = true, agent_messages = true })
+  check_removed_tools()
+end
 check(not pcall(setup, { inbound_sessions = 'yes' }) and select(2, pcall(setup, { inbound_sessions = 'yes' })):find('inbound_sessions must be boolean', 1, true),
   'non-boolean inbound_sessions refused')
 
@@ -194,10 +206,16 @@ check(noted('not delivered (empty message)') == 1 and vim.deep_equal(vim.api.nvi
 steering.deliver(a, 'start a run', function() end)
 check(loop.running(a), 'held provider keeps the run going')
 local steer = to_sync()
-finish(steer, sync_output({ deliver = { record(3, alpha_thread, 'phone steer') } }))
+local quote = ('b'):rep(32)
+finish(steer, sync_output({ deliver = {
+  record(3, alpha_thread, 'phone steer'), record(70, alpha_thread, 'STRAPS-ANSWER/1 {', quote),
+  record(71, alpha_thread, 'STRAPS-ANSWER/1 {"text":"late"}', quote), record(72, alpha_thread, 'quoted steer', quote),
+} }))
 settle()
 local queue = vim.b[a].straps_steering
-check(type(queue) == 'table' and queue[#queue].text == 'phone steer' and queue[#queue].phone == true, 'a running session is steered with a phone entry')
+check(#queue == 2, 'without session_sync, malformed and late answers stay out of chat')
+check(queue[1].text == 'phone steer' and queue[1].phone == true and queue[2].text == 'quoted steer' and queue[2].phone == true,
+  'quoted and unquoted phone messages each steer the running session once')
 _G.inbound_hold = false
 release()
 wait_for(function() return not loop.running(a) end, 'steered run end')
@@ -418,6 +436,7 @@ vim.wait(50, function() return false end, 5)
 check(#calls == before_leave, 'leave waits for the in-flight sync')
 finish(in_flight, sync_output())
 local leave = next_call('sync')
+check(vim.islist(input(leave).waiting) and #input(leave).waiting == 0, 'leave sends an empty waiting list')
 check(#calls == before_leave + 1 and input(leave).leave == true and #input(leave).sessions == 0 and leave.argv[3] == helper_state,
   'turning the option off runs a leave with the previous settings after the in-flight sync')
 finish(leave, vim.json.encode({ status = 'ok', slot = 'unchanged', cut = {} }))
@@ -653,356 +672,19 @@ local via_link = state.open_session_file(link .. '/' .. linked_name)
 local linked = to_sync()
 check(vim.b[via_link].straps_messenger_thread_id == alpha_thread, 'a thread ID is stable across wipe and reopen through a symlinked directory')
 finish(linked, sync_output())
-a = via_link
-
-registry.define({ name = 'fn.provider', kind = 'fn', source = 'return function(_, ctx) return _G.ask_provider(ctx) end' })
-setup({ agent_messages = true })
-finish(next_call('inbox'), '[]')
-finish(next_call('sync'), sync_output())
-local mid = ('a'):rep(32)
-local ask_result
-_G.ask_provider = function(ctx)
-  ask_result = { pcall(registry.call, 'tool.ask_app', { question = 'Which?', context = 'ctx' }, ctx) }
-  return { stop_reason = 'end_turn', content = { { type = 'text', text = 'done' } } }
+local same, other = session('Shared title'), session('Shared title')
+local titles = to_sync()
+local left, right = listed(titles, same), listed(titles, other)
+check(left.title == 'Shared title' and right.title == left.title and left.thread_id ~= right.thread_id,
+  'sessions with the same title have distinct threads')
+finish(titles, sync_output())
+local path = vim.api.nvim_buf_get_name(same)
+for _, title in ipairs({ '', ('🔔'):rep(2048) .. 'x', 'bad\nline', 'bad\0nul', 'bad\127', 'bad\255' }) do
+  assert(state.set_session_title(path, title))
+  local fallback = to_sync()
+  check(listed(fallback, same).title == vim.fs.basename(path), 'missing or unusable durable title uses the transcript basename')
+  finish(fallback, sync_output())
 end
-local asker = state.new_session()
-state.append_text(asker, 'ask')
-local receives = count_of('receive')
-loop.start(asker)
-finish(next_call('send-tracked'), vim.json.encode({ status = 'sent', id = mid }))
-finish(next_call('reply'), 'null')
-local waiting_sync = to_sync()
-check(vim.deep_equal(input(waiting_sync).waiting, { mid }), 'sync carries the waiting question ID')
-check(count_of('receive') == receives, 'ask_app in waiter mode runs no receive of its own')
-finish(waiting_sync, sync_output())
-finish(next_call('wait'), vim.json.encode({ status = 'empty' }))
-local answer = record(60, vim.b[asker].straps_messenger_thread_id, 'answer', mid)
-finish(next_call('reply'), vim.json.encode(answer))
-wait_for(function() return ask_result ~= nil end, 'ask result')
-check(ask_result[1] and vim.deep_equal(vim.json.decode(ask_result[2]), answer), 'a v4 reply with thread_id passes lookup after a wait wakes the waiter')
-finish(next_call('sync'), sync_output())
-local after_ask = to_sync()
-check(#input(after_ask).waiting == 0, 'a finished ask leaves waiting')
-finish(after_ask, sync_output())
-ask_result = nil
-local raced = state.new_session()
-state.append_text(raced, 'ask')
-loop.start(raced)
-local rid = ('f'):rep(32)
-finish(next_call('send-tracked'), vim.json.encode({ status = 'sent', id = rid }))
-local held_reply = next_call('reply')
-finish(next_call('wait'), vim.json.encode({ status = 'ready' }))
-finish(next_call('receive'), '[]')
-finish(next_call('sync'), sync_output())
-finish(held_reply, 'null')
-local raced_answer = record(63, vim.b[raced].straps_messenger_thread_id, 'raced answer', rid)
-local second_reply
-local looked_again = vim.wait(1000, function()
-  for _, p in ipairs(calls) do if p.command == 'reply' and not p.done and p ~= held_reply then second_reply = p end end
-  return second_reply ~= nil
-end, 2)
-check(looked_again, 'a wake during the lookup makes ask_app look again before the next wait result')
-finish(second_reply, vim.json.encode(raced_answer))
-wait_for(function() return ask_result ~= nil end, 'raced ask')
-check(ask_result[1] and vim.json.decode(ask_result[2]).text == 'raced answer', 'the raced ask returns its answer')
-ask_result = nil
-local polled_ask = state.new_session()
-state.append_text(polled_ask, 'ask')
-loop.start(polled_ask)
-local did = ('d'):rep(32)
-finish(next_call('send-tracked'), vim.json.encode({ status = 'sent', id = did }))
-finish(next_call('reply'), 'null')
-local live_wait
-wait_for(function()
-  for i = #calls, 1, -1 do
-    if calls[i].command == 'wait' and not calls[i].done then live_wait = calls[i]; return true end
-  end
-end, 'live wait')
-finish(live_wait, 'straps-message-client: unknown command', 1)
-settle()
-local held_sync
-wait_for(function()
-  for _, p in ipairs(vim.list_slice(calls)) do
-    if not p.done then
-      if p.command == 'sync' then
-        if vim.tbl_contains(input(p).waiting, did) then held_sync = true end
-        finish(p, sync_output())
-      elseif p.command == 'reply' then
-        finish(p, held_sync and vim.json.encode(record(62, nil, 'v1 on', did)) or 'null')
-      elseif p.command == 'receive' then
-        finish(p, '[]')
-      elseif p.command == 'wait' and vim.uv.hrtime() - p.started > 20e6 then
-        finish(p, vim.json.encode({ status = 'empty' }))
-      end
-    end
-  end
-  return ask_result ~= nil
-end, 'ask after watch became unsupported')
-check(messenger.status() == 'watch_unsupported' and held_sync == true, 'with the watch unsupported during an ask, sync still carries its question ID')
-check(ask_result[1] and vim.json.decode(ask_result[2]).text == 'v1 on', 'a v1 reply completes the ask with the feature on')
-setup({ agent_messages = true })
-finish(next_call('inbox'), '[]')
-finish(next_call('sync'), sync_output())
-ask_result = nil
-local cancelled = state.new_session()
-state.append_text(cancelled, 'ask')
-loop.start(cancelled)
-finish(next_call('send-tracked'), vim.json.encode({ status = 'sent', id = ('b'):rep(32) }))
-finish(next_call('reply'), 'null')
-settle()
-loop.stop(cancelled)
-wait_for(function() return ask_result ~= nil end, 'cancelled ask')
-local after_cancel = to_sync()
-check(not ask_result[1] and #input(after_cancel).waiting == 0, 'a cancelled ask leaves waiting')
-finish(after_cancel, sync_output())
-ask_result = nil
-local fallback = state.new_session()
-state.append_text(fallback, 'ask')
-loop.start(fallback)
-finish(next_call('send-tracked'), vim.json.encode({ status = 'sent', id = ('c'):rep(32) }))
-finish(next_call('reply'), 'null')
-settle()
-setup({ agent_messages = true, inbound_sessions = false })
-finish(next_call('reply'), 'null')
-local fallback_reply = calls[#calls]
-local own = next_call('receive')
-check(fallback_reply.command == 'reply' and follows(fallback_reply, own), 'a second setup during an ask falls back to the ask_app receive loop')
-finish(own, '[]')
-finish(next_call('reply'), vim.json.encode(record(61, nil, 'v1 answer', ('c'):rep(32))))
-wait_for(function() return ask_result ~= nil end, 'fallback ask')
-check(ask_result[1] and vim.json.decode(ask_result[2]).text == 'v1 answer', 'a v1 reply reaches ask_app after the fallback')
-
-close_all()
-
-local function check_questions()
-  local function newest_open(command, id)
-    local found
-    wait_for(function()
-      for _, p in ipairs(calls) do if p.command == command and not p.done and (not id or p.argv[5] == id) then found = p end end
-      return found ~= nil
-    end, command .. ' ' .. (id or ''))
-    return found
-  end
-  local results = {}
-  _G.ask_provider = function(ctx)
-    if not results[ctx.bufnr] then
-      results[ctx.bufnr] = { pcall(registry.call, 'tool.ask_app', { question = 'Which?', context = 'ctx' }, ctx) }
-    end
-    return { stop_reason = 'end_turn', content = { { type = 'text', text = 'done' } } }
-  end
-  local function asked(id)
-    local buf = state.new_session()
-    state.append_text(buf, 'ask')
-    loop.start(buf)
-    finish(next_call('send-tracked'), vim.json.encode({ status = 'sent', id = id }))
-    local lookup = newest_open('reply', id)
-    return buf, lookup
-  end
-  local function question_id(digit) return ('c'):rep(31) .. digit end
-  local function transcript(buf) return table.concat(vim.api.nvim_buf_get_lines(buf, 0, -1, false), '\n') end
-  local function occurrences(buf, text) return select(2, transcript(buf):gsub(vim.pesc(text), '')) end
-  local function queued(buf) return #(vim.b[buf].straps_steering or {}) end
-  local function answer_lookups()
-    for _, p in ipairs(vim.list_slice(calls)) do
-      if p.command == 'reply' and not p.done then finish(p, 'null') end
-    end
-  end
-  local function result_of(buf, what)
-    wait_for(function() answer_lookups(); return results[buf] ~= nil end, what)
-    return results[buf]
-  end
-  local function delivers(...)
-    finish(to_sync(), sync_output({ deliver = { ... } }))
-    settle()
-  end
-  local function thread_of(buf) return vim.b[buf].straps_messenger_thread_id end
-
-  setup({ agent_messages = true })
-  finish(next_call('inbox'), '[]')
-  finish(next_call('sync'), sync_output())
-  local left, left_lookup = asked(question_id('1'))
-  finish(left_lookup, 'null')
-  local right, right_lookup = asked(question_id('2'))
-  finish(right_lookup, 'null')
-  local bystander = state.new_session()
-  local unquoted = record(70, thread_of(left), 'unquoted for left')
-  delivers(unquoted)
-  local left_result = result_of(left, 'unquoted result')
-  check(left_result[1], 'an unquoted message ends the ask in its session')
-  local decoded = vim.json.decode(left_result[2])
-  check(decoded.text == 'unquoted for left' and decoded.id == unquoted.id, 'the result holds the unquoted message')
-  check(decoded.reply_to == nil and type(decoded.note) == 'string' and decoded.note:find('without quoting the question', 1, true), 'the result says that the message does not quote the question')
-  wait_for(function() return not loop.running(left) end, 'left run end')
-  check(occurrences(left, 'unquoted for left') == 0 and queued(left) == 0, 'the returned message does not also enter the session')
-  check(results[right] == nil and loop.running(right), 'an unquoted message leaves the question of another session waiting')
-  answer_lookups()
-  local left_sync = to_sync()
-  check(vim.deep_equal(input(left_sync).waiting, { question_id('2') }), 'only the answered question leaves the waiting list')
-  finish(left_sync, sync_output())
-  _G.inbound_hold = false
-  delivers(record(71, thread_of(bystander) or vim.fn.sha256('straps-messenger thread\0' .. vim.uv.fs_realpath(vim.api.nvim_buf_get_name(bystander))):sub(1, 32), 'for the bystander'))
-  wait_for(function() return results[bystander] ~= nil or loop.running(bystander) end, 'bystander run')
-  check(provenance.get(bystander).latest == 'for the bystander' and results[right] == nil, 'a message to a session that is not waiting starts that session')
-  loop.stop(bystander)
-  wait_for(function() answer_lookups(); return not loop.running(bystander) end, 'bystander stop')
-  delivers(record(72, thread_of(right), 'about another message', question_id('9')))
-  check(results[right] == nil and queued(right) == 1, 'a message that quotes another message steers the waiting session')
-  delivers(record(73, thread_of(right), 'late quoted answer', question_id('2')))
-  local quoted = vim.json.decode(result_of(right, 'quoted result')[2])
-  check(quoted.text == 'late quoted answer', 'a delivered message that quotes the waiting question ends the ask')
-  check(quoted.note == nil, 'a result that quotes the question has no note')
-  wait_for(function() return not loop.running(right) end, 'right run end')
-  check(occurrences(right, 'late quoted answer') == 0, 'a delivered quoted answer does not also enter the session')
-  check(occurrences(right, 'about another message') == 1, 'a message that quotes another message enters the session once')
-
-  local overlapping, overlapping_lookup = asked(question_id('3'))
-  delivers(record(74, thread_of(overlapping), 'unquoted during lookup'))
-  finish(overlapping_lookup, vim.json.encode(record(75, thread_of(overlapping), 'quoted during lookup', question_id('3'))))
-  wait_for(function() return results[overlapping] ~= nil end, 'overlapping result')
-  check(vim.json.decode(results[overlapping][2]).text == 'quoted during lookup', 'a quoted reply already read by the lookup is the result')
-  wait_for(function() return not loop.running(overlapping) and occurrences(overlapping, 'unquoted during lookup') > 0 end, 'unquoted message after lookup')
-  check(occurrences(overlapping, 'unquoted during lookup') == 1, 'the unquoted message that lost to a quoted reply enters the session once')
-
-  local stopped, stopped_lookup = asked(question_id('4'))
-  finish(stopped_lookup, 'null')
-  settle()
-  local handing_out = to_sync()
-  handing_out.done = true
-  handing_out.opts.stdout(nil, sync_output({ deliver = { record(76, thread_of(stopped), 'unquoted before stop') } }))
-  handing_out.exit({ code = 0, signal = 0 })
-  vim.schedule(function() loop.stop(stopped) end)
-  wait_for(function() return results[stopped] ~= nil end, 'stopped ask')
-  check(not results[stopped][1], 'a stop after the message arrived still cancels the ask')
-  wait_for(function() return occurrences(stopped, 'unquoted before stop') + queued(stopped) > 0 end, 'message after the stop')
-  wait_for(function() return not loop.running(stopped) end, 'stopped run end')
-  settle()
-  check(occurrences(stopped, 'unquoted before stop') + queued(stopped) == 1, 'a message that arrived just before the stop reaches the session once')
-
-  local pair_results = {}
-  local pair_done = false
-  local question_names = { 'older', 'middle', 'newer' }
-  _G.ask_provider = function(ctx)
-    if not pair_done then
-      local function body(name)
-        return function(child)
-          pair_results[name] = registry.call('tool.ask_app', { question = name, context = 'ctx' }, child)
-          return 'finished'
-        end
-      end
-      ctx.run_parallel(vim.tbl_map(body, question_names))
-      pair_done = true
-    end
-    return { stop_reason = 'end_turn', content = { { type = 'text', text = 'done' } } }
-  end
-  local double = state.new_session()
-  state.append_text(double, 'ask twice')
-  loop.start(double)
-  local function accept(name, id)
-    local found
-    wait_for(function()
-      for _, p in ipairs(calls) do
-        if p.command == 'send-tracked' and not p.done and vim.startswith(input(p).text, name) then found = p end
-      end
-      return found
-    end, name)
-    finish(found, vim.json.encode({ status = 'sent', id = id }))
-    finish(newest_open('reply', id), 'null')
-  end
-  accept('older', question_id('5'))
-  accept('middle', question_id('b'))
-  accept('newer', question_id('6'))
-  local real_pairs = pairs
-  local function walk_questions(...)
-    local order = vim.tbl_map(question_id, { ... })
-    pairs = function(t)
-      local held = {}
-      for _, id in ipairs(order) do if t[id] ~= nil then held[#held + 1] = id end end
-      if #held < 2 then return real_pairs(t) end
-      local i = 0
-      return function()
-        i = i + 1
-        if held[i] then return held[i], t[held[i]] end
-      end
-    end
-  end
-  walk_questions('5', 'b', '6')
-  delivers(record(77, thread_of(double), 'first unquoted'))
-  wait_for(function() answer_lookups(); return next(pair_results) ~= nil end, 'first of three results')
-  check(pair_results.newer and vim.json.decode(pair_results.newer).text == 'first unquoted', 'the newest of three questions in one session gets the unquoted message')
-  settle()
-  check(pair_results.older == nil and pair_results.middle == nil and queued(double) == 0, 'the older questions keep waiting and nothing steers the session')
-  walk_questions('b', '5')
-  delivers(record(80, thread_of(double), 'middle unquoted'))
-  wait_for(function() answer_lookups(); return pair_results.middle or pair_results.older end, 'second of three results')
-  pairs = real_pairs
-  check(pair_results.middle and vim.json.decode(pair_results.middle).text == 'middle unquoted', 'the newest question wins when it is walked first')
-  delivers(record(78, thread_of(double), 'second unquoted'), record(79, thread_of(double), 'third unquoted'))
-  wait_for(function() answer_lookups(); return pair_done end, 'all results')
-  check(vim.json.decode(pair_results.older).text == 'second unquoted', 'the next unquoted message answers the oldest question')
-  wait_for(function() return not loop.running(double) end, 'double run end')
-  check(occurrences(double, 'third unquoted') == 1 and occurrences(double, 'second unquoted') == 0 and occurrences(double, 'first unquoted') == 0,
-    'a message beyond the waiting questions enters the session once')
-
-  pair_done, pair_results, question_names = false, {}, { 'older', 'newer' }
-  local abandoned = state.new_session()
-  state.append_text(abandoned, 'ask twice')
-  loop.start(abandoned)
-  accept('older', question_id('7'))
-  accept('newer', question_id('8'))
-  settle()
-  local before_abandon = to_sync()
-  before_abandon.done = true
-  before_abandon.opts.stdout(nil, sync_output({ deliver = { record(81, thread_of(abandoned), 'unquoted before parallel stop') } }))
-  before_abandon.exit({ code = 0, signal = 0 })
-  vim.schedule(function() loop.stop(abandoned) end)
-  wait_for(function() return occurrences(abandoned, 'unquoted before parallel stop') + queued(abandoned) > 0 end, 'message after the parallel stop')
-  wait_for(function() return not loop.running(abandoned) end, 'parallel stop run end')
-  settle()
-  check(next(pair_results) == nil and occurrences(abandoned, 'unquoted before parallel stop') + queued(abandoned) == 1,
-    'a stop of parallel questions sends an unreturned message to the session once')
-  local after_abandon = to_sync()
-  check(#input(after_abandon).waiting == 0, 'stopped parallel questions leave the waiting list')
-  finish(after_abandon, sync_output())
-
-  messenger._timing.retry_ms = 10
-  results = {}
-  _G.ask_provider = function(ctx)
-    if not results[ctx.bufnr] then
-      results[ctx.bufnr] = { pcall(registry.call, 'tool.ask_app', { question = 'Which?', context = 'ctx' }, ctx) }
-    end
-    return { stop_reason = 'end_turn', content = { { type = 'text', text = 'done' } } }
-  end
-  local offline, offline_lookup = asked(question_id('a'))
-  finish(offline_lookup, 'null')
-  local sends_before = count_of('send-tracked')
-  for _ = 1, 3 do
-    finish(next_call('wait'), 'relay down', 7)
-    finish(next_call('sync'), sync_output({ slot = 'failed', slot_error = 'relay down' }))
-    settle()
-    answer_lookups()
-  end
-  check(messenger.status() == 'retrying', 'the watch is retrying before the ask makes its own receive')
-  messenger._timing.retry_ms = 60000
-  local own_receive
-  wait_for(function()
-    answer_lookups()
-    own_receive = open('receive')
-    return own_receive ~= nil
-  end, 'ask receive during the outage')
-  local offline_notices = noted('relay error, still waiting')
-  finish(own_receive, 'relay down', 7)
-  wait_for(function() answer_lookups(); return noted('relay error, still waiting') == offline_notices + 1 end, 'retry notice')
-  check(loop.running(offline) and results[offline] == nil, 'the ask keeps waiting while the relay is down')
-  local recovered_notices = noted('relay back, still waiting')
-  finish(newest_open('wait'), vim.json.encode({ status = 'empty' }))
-  wait_for(function() answer_lookups(); return noted('relay back, still waiting') == recovered_notices + 1 end, 'recovery notice')
-  check(noted('relay back, still waiting') == recovered_notices + 1 and open('receive') == nil, 'a watch that recovers ends the retry pause of the ask')
-  finish(newest_open('sync'), sync_output({ deliver = { record(82, thread_of(offline), 'unquoted after outage') } }))
-  check(vim.json.decode(result_of(offline, 'result after outage')[2]).text == 'unquoted after outage', 'an unquoted message ends the ask after an outage')
-  check(count_of('send-tracked') == sends_before, 'an outage with the watch running sends no question again')
-end
-check_questions()
-
 close_all()
 vim.system = real_system
 vim.fn.delete(dir, 'rf')

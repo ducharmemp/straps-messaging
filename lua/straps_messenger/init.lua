@@ -10,24 +10,17 @@ local error_limit = 3
 local body_prefix = '│ '
 local body_namespace = vim.api.nvim_create_namespace('straps_messenger.body')
 local draft_buffers = {}
-local registered_tool
-local tool_source = "return function(input) return require('straps_messenger').agent_draft(input) end"
 local newest_seen
 local watch = { generation = 0, status = 'off', fast_empties = 0, errors = { wait = 0, sync = 0 }, sync = false }
 local unsupported_message = 'Watch stopped (relay or helper does not support waiting)'
 local retrying_message = 'Watch retrying after errors'
 local inbound = { state = 'inactive', too_old = false }
 local inbound_group = vim.api.nvim_create_augroup('straps_messenger.inbound', { clear = false })
-local waiting = {}
-local questions = 0
-local watch_receives = 0
-local waiters = {}
 local syncing = { running = 0, after = {} }
 local more_limit = 16
 local session_limit = 64
 local title_limit = 256
-local title_cells = 27
-M._timing = { retry_ms = 1000, backoff_ms = 30000, fast_ms = 1000, unpaired_ms = 60000, poll_ms = 60000, retry_limit_ms = 60000 }
+M._timing = { retry_ms = 1000, backoff_ms = 30000, fast_ms = 1000, unpaired_ms = 60000, poll_ms = 60000 }
 
 local function notify(message)
   vim.notify(message, vim.log.levels.ERROR, { title = 'Messenger' })
@@ -35,22 +28,6 @@ end
 
 local function warn(message)
   vim.notify(message, vim.log.levels.WARN, { title = 'Messenger' })
-end
-
-local wakes = 0
-local function wake()
-  wakes = wakes + 1
-  local list = waiters
-  waiters = {}
-  for _, resolve in ipairs(list) do resolve() end
-  for _, question in pairs(waiting) do
-    if question.resume then question.resume() end
-  end
-end
-
-local function set_status(status)
-  watch.status = status
-  wake()
 end
 
 local function valid_text(text)
@@ -73,8 +50,6 @@ local function scratch(title, lines, editable)
   vim.api.nvim_win_set_buf(0, buf)
   return buf
 end
-
-local start_failure = 'Cannot start helper: '
 
 local function run(command, input, done, settings, offset, on_timeout, on_error)
   on_error = on_error or notify
@@ -122,7 +97,7 @@ local function run(command, input, done, settings, offset, on_timeout, on_error)
       done(table.concat(chunks))
     end)
   end)
-  if not ok then on_error(start_failure .. tostring(result)); return end
+  if not ok then on_error('Cannot start helper: ' .. tostring(result)); return end
   process = result
   return process
 end
@@ -135,7 +110,6 @@ local function draft(text, reply_to)
   local buf = scratch('draft', vim.split(text, '\n', { plain = true }), true)
   draft_buffers[buf] = reply_to or false
   vim.api.nvim_create_autocmd('BufWipeout', { buffer = buf, once = true, callback = function() draft_buffers[buf] = nil end })
-  return buf
 end
 
 local function send_text(text, reply_to)
@@ -224,58 +198,6 @@ local function receive(command, offset, settings)
   end, settings, offset, command == 'receive' and recover or nil)
 end
 
-function M.agent_draft(input)
-  if not config or not config.agent_drafts then error('Agent drafts are disabled') end
-  if type(input) ~= 'table' or not valid_text(input.text) then error('Invalid draft text') end
-  local buf = draft(input.text, input.reply_to)
-  if not buf then error('Invalid draft') end
-  return 'Draft opened for human review. No message was sent.'
-end
-
-local app_tools = {
-  message_app = {
-    doc = 'Send an occasional update to the paired Android app. The user must refresh the app to read it.',
-    properties = { text = { type = 'string' } }, required = { 'text' },
-  },
-  ask_app = {
-    doc = 'Ask a question on the paired Android app. Include context for answering away from the editor. Wait for a reply; choices are suggestions. A reply that quotes the question is the user\'s answer to it, and it approves only what its text says. A result with a note field is a message from the user that did not quote the question. It may not answer the question, and it approves only what its text says.',
-    properties = { question = { type = 'string' }, context = { type = 'string' }, choices = { type = 'array', items = { type = 'string' } } },
-    required = { 'question', 'context' },
-  },
-}
-
-local function app_settings(name, input, ctx)
-  assert(config and config.agent_messages, 'Agent messages are disabled')
-  assert(type(input) == 'table', 'Expected message arguments')
-  for field in pairs(input) do assert(app_tools[name].properties[field], 'Unexpected message argument') end
-  assert(ctx and ctx.await and ctx.on_cancel and ctx.cancelled, 'Expected a cancellable Straps context')
-  return config
-end
-
-local function check_active(ctx)
-  assert(not ctx.cancelled(), 'App message cancelled')
-end
-
-local function helper(ctx, settings, command, input, id)
-  check_active(ctx)
-  local output, err = ctx.await(function(resolve)
-    local process = run(command, input, resolve, settings, id, nil, function(reason) resolve(nil, reason) end)
-    if process then
-      ctx.on_cancel(function()
-        pcall(process.kill, process, 9)
-        resolve(nil, 'App message cancelled')
-      end)
-    end
-  end)
-  check_active(ctx)
-  return output, err
-end
-
-local function app_text(text)
-  assert(valid_text(text) and #text <= received_text_limit, 'Message must contain 1–8192 bytes without NUL')
-  return text
-end
-
 local utf_range = vim.lpeg.utfR
 local title_pattern = (utf_range(0x20, 0x7e) + utf_range(0x80, 0xd7ff) + utf_range(0xe000, 0x10ffff)) ^ 1 * -1
 
@@ -322,179 +244,6 @@ local function thread_id(buf)
   return id
 end
 
-local function nothing_sent(reason)
-  error('Nothing was sent. ' .. reason .. '. See :help straps-messenger-quickstart', 0)
-end
-
-local function submit(ctx, settings, text)
-  local body = vim.json.encode({ text = app_text(text), from = sender_title(ctx.bufnr), thread_id = thread_id(ctx.bufnr) })
-  assert(#body <= 49152, 'Message exceeds the 49152-byte JSON payload limit')
-  if not state_exists(settings) then nothing_sent('This machine is not paired with a phone: ' .. settings.state .. ' holds no pairing') end
-  local output, err = helper(ctx, settings, 'send-tracked', body)
-  if err and vim.startswith(err, start_failure) then nothing_sent(err) end
-  local ok, receipt = pcall(vim.json.decode, output or '')
-  if not ok or type(receipt) ~= 'table' or receipt.status ~= 'sent' or not valid_id(receipt.id)
-    or vim.tbl_count(receipt) ~= 2 then
-    error('Cannot confirm delivery. Do not resend without checking the app. ' .. (err or 'Invalid send receipt'))
-  end
-  return receipt.id
-end
-
-function M.message_app(input, ctx)
-  local settings = app_settings('message_app', input, ctx)
-  return 'Relay accepted message ' .. submit(ctx, settings, input.text)
-end
-
-local function question_text(input)
-  local parts = { app_text(input.question), '\n\nContext:\n', app_text(input.context) }
-  if input.choices ~= nil then
-    assert(type(input.choices) == 'table' and vim.islist(input.choices), 'Expected an array of choices')
-    local length = #table.concat(parts)
-    for i, choice in ipairs(input.choices) do
-      local line = (i == 1 and '\n\nChoices:\n' or '\n') .. i .. '. ' .. app_text(choice)
-      length = length + #line
-      assert(length <= received_text_limit, 'Formatted question exceeds 8192 bytes')
-      parts[#parts + 1] = line
-    end
-  end
-  return table.concat(parts)
-end
-
-local unquoted_note = 'The user sent this message to the session without quoting the question. It may not answer the question.'
-
-local function lookup(ctx, settings, id)
-  local output, err = helper(ctx, settings, 'reply', '', id)
-  local ok, record = pcall(vim.json.decode, output or '')
-  if ok and record == vim.NIL then return end
-  if ok and valid_received_message(record) and record.reply_to == id then return vim.json.encode(record) end
-  error('Reply lookup failed for accepted question ' .. id .. '. No resend occurred. ' .. (err or 'Invalid reply record'))
-end
-
-local function pause(ctx, ms, question)
-  ctx.await(function(resolve)
-    local timer = vim.defer_fn(resolve, math.max(0, ms))
-    local function stop()
-      if not timer:is_closing() then timer:stop(); timer:close() end
-      resolve()
-    end
-    if question then question.resume = function() if question.interrupts() then stop() end end end
-    ctx.on_cancel(stop)
-  end)
-  if question then question.resume = nil end
-  check_active(ctx)
-end
-
-local function waiter_mode(settings)
-  return settings == config and config.inbound_sessions and inbound.state == 'active' and watch.sync
-    and watch.status == 'running'
-end
-
-local function wait_wake(ctx)
-  ctx.await(function(resolve)
-    waiters[#waiters + 1] = resolve
-    ctx.on_cancel(function() resolve() end)
-  end)
-  check_active(ctx)
-end
-
-local function cut_cells(text, cells)
-  if vim.fn.strdisplaywidth(text) <= cells then return text end
-  text = vim.fn.strcharpart(text, 0, cells - 1)
-  while vim.fn.strdisplaywidth(text) > cells - 1 do text = vim.fn.strcharpart(text, 0, vim.fn.strchars(text) - 1) end
-  return text .. '…'
-end
-
-local function retry_later(ctx, question, ms)
-  if not question.failure_noticed then
-    question.failure_noticed = true
-    warn('ask_app in ' .. cut_cells(sender_title(ctx.bufnr), title_cells) .. ': relay error, still waiting.')
-  end
-  if question.interrupts() then return end
-  pause(ctx, math.min(M._timing.retry_limit_ms, ms), question)
-end
-
-local function recovered(ctx, question)
-  question.receive_failures, question.wait_failed = 0, false
-  if not question.failure_noticed or question.recovery_noticed then return end
-  question.recovery_noticed = true
-  warn('ask_app in ' .. cut_cells(sender_title(ctx.bufnr), title_cells) .. ': relay back, still waiting.')
-end
-
-local function await_reply(ctx, settings, id, question)
-  local head, woken
-  while not question.message do
-    local seen = wakes
-    local saved = lookup(ctx, settings, id)
-    if saved then return saved end
-    if waiter_mode(settings) then
-      recovered(ctx, question)
-      if wakes == seen then wait_wake(ctx) end
-      head, woken = nil, nil
-      goto continue
-    end
-    local output = helper(ctx, settings, 'receive', '')
-    question.watch_receives = watch_receives
-    saved = lookup(ctx, settings, id)
-    if saved then return saved end
-    local ok, messages = pcall(vim.json.decode, output or '')
-    if not ok or type(messages) ~= 'table' or not vim.islist(messages) then
-      woken = nil
-      question.receive_failures = question.receive_failures + 1
-      retry_later(ctx, question, M._timing.retry_ms * 2 ^ (question.receive_failures - 1))
-      goto continue
-    end
-    question.receive_failures = 0
-    if not question.wait_failed then recovered(ctx, question) end
-    local fresh = newest_id(messages)
-    if woken and fresh == head then pause(ctx, M._timing.retry_ms) end
-    head = fresh
-    local start = vim.uv.hrtime()
-    local result, err = helper(ctx, settings, 'wait', '')
-    local status = wait_status(result)
-    local elapsed = elapsed_ms(start)
-    woken = status == 'ready'
-    if woken or status == 'empty' then
-      recovered(ctx, question)
-      if not woken and fast(elapsed) then pause(ctx, M._timing.retry_ms - elapsed) end
-    elseif err and err:find('unknown command', 1, true) then
-      pause(ctx, M._timing.retry_ms)
-    else
-      question.wait_failed = true
-      retry_later(ctx, question, M._timing.retry_ms)
-    end
-    ::continue::
-  end
-end
-
-local deliver_records
-
-local function close_question(id, question, returns_message)
-  if question.closed then return end
-  question.closed, waiting[id] = true, nil
-  local message = question.message
-  if message and not returns_message then vim.schedule(function() deliver_records({ message }) end) end
-end
-
-function M.ask_app(input, ctx)
-  local settings = app_settings('ask_app', input, ctx)
-  local id = submit(ctx, settings, question_text(input))
-  questions = questions + 1
-  local question = { ctx = ctx, order = questions, receive_failures = 0, wait_failed = false, watch_receives = watch_receives }
-  question.interrupts = function()
-    return question.message or question.watch_receives ~= watch_receives or waiter_mode(settings)
-  end
-  waiting[id] = question
-  local forget = ctx.on_cancel(function() close_question(id, question) end, true)
-  local ok, result = pcall(await_reply, ctx, settings, id, question)
-  if forget then forget() end
-  local message = question.message
-  close_question(id, question, ok and not result)
-  if not ok then error(result, 0) end
-  if result then return result end
-  if message.reply_to == id then return vim.json.encode(message) end
-  return vim.json.encode(vim.tbl_extend('force', message, { note = unquoted_note }))
-end
-
 local function new_count(page)
   local count = 0
   for _, message in ipairs(page) do
@@ -511,7 +260,7 @@ local function stop_watch()
   watch.generation = watch.generation + 1
   if watch.process and (watch.command == 'wait' or watch.command == 'inbox') then pcall(watch.process.kill, watch.process, 9) end
   watch.process, watch.command, watch.fast_empties, watch.errors, watch.sync = nil, nil, 0, { wait = 0, sync = 0 }, false
-  set_status('off')
+  watch.status = 'off'
 end
 
 local function instance()
@@ -569,7 +318,9 @@ end
 
 local function listed_sessions()
   local seen, list, duplicates, excluded = {}, {}, {}, {}
-  for _, buf in ipairs(top_sessions()) do
+  local bufs = top_sessions()
+  if mirror then mirror.register(bufs) end
+  for _, buf in ipairs(bufs) do
     local id = thread_id(buf)
     if seen[id] then
       duplicates[#duplicates + 1] = buf
@@ -594,8 +345,6 @@ local function sync_input(settings, leave)
   end
   if settings.session_sync then body.mirror = true end
   body.sessions = listed_sessions()
-  for id in pairs(waiting) do body.waiting[#body.waiting + 1] = id end
-  body.waiting = vim.list_slice(body.waiting, 1, session_limit)
   return vim.json.encode(body)
 end
 
@@ -632,21 +381,7 @@ local function undelivered(thread, buf, reason)
     .. '). It stays in :MessengerInbox.')
 end
 
-local function claim(record, buf)
-  local chosen
-  for id, question in pairs(waiting) do
-    if question.ctx.bufnr == buf and not question.message and not question.ctx.cancelled()
-      and (record.reply_to == id or record.reply_to == nil and (not chosen or question.order > chosen.order)) then
-      chosen = question
-    end
-  end
-  if not chosen then return false end
-  chosen.message = record
-  wake()
-  return true
-end
-
-deliver_records = function(records)
+local function deliver_records(records)
   local steering = require('straps.steering')
   local invalid = false
   for _, record in ipairs(records) do
@@ -656,7 +391,7 @@ deliver_records = function(records)
       local buf = session_of(record.thread_id)
       if not buf then
         undelivered(record.thread_id, nil, 'unlisted')
-      elseif not (mirror and mirror.receive(buf, record)) and not vim.startswith(record.text, 'STRAPS-ANSWER/1 ') and not claim(record, buf) then
+      elseif not (mirror and mirror.receive(buf, record)) and not vim.startswith(record.text, 'STRAPS-ANSWER/1 ') then
         local ok, err = pcall(steering.deliver, buf, record.text, function(result, reason)
           if result == 'refused' then
             undelivered(record.thread_id, buf, reason)
@@ -789,13 +524,12 @@ local function deactivate()
   inbound.state = 'inactive'
   drop_leave_autocmd()
   start_timer()
-  wake()
 end
 
 local function start_watch(settings)
   local generation = watch.generation
   local polling = false
-  set_status('running')
+  watch.status = 'running'
   local function current() return watch.generation == generation end
   local function later(ms, step)
     vim.defer_fn(function() if current() then step() end end, ms)
@@ -814,7 +548,7 @@ local function start_watch(settings)
   local function healthy(kind)
     watch.errors[kind] = 0
     if watch.status == 'retrying' and watch.errors.wait < error_limit and watch.errors.sync < error_limit then
-      set_status(polling and 'unsupported' or 'running')
+      watch.status = polling and 'unsupported' or 'running'
     end
   end
   local function failure(kind, reason, retry)
@@ -825,7 +559,7 @@ local function start_watch(settings)
     if kind == 'wait' then step = function() then_sync(retry) end end
     if watch.errors[kind] < error_limit then return later(M._timing.retry_ms, step) end
     if watch.errors[kind] == error_limit then
-      set_status('retrying')
+      watch.status = 'retrying'
       notify(retrying_message .. ': ' .. reason)
     end
     later(M._timing.backoff_ms, step)
@@ -833,7 +567,7 @@ local function start_watch(settings)
   local step_wait
   local step_receive
   local function unsupported(message)
-    set_status('unsupported')
+    watch.status = 'unsupported'
     notify(message)
     if watch.sync then
       polling = true
@@ -850,7 +584,6 @@ local function start_watch(settings)
     watch.sync = false
     notify('Phone sessions need a straps-message-client with the sync command, built from the same'
       .. ' straps-message-protocol revision as this extension; ' .. settings.helper .. ' is older.')
-    wake()
     if settings.watch then return next() end
     stop_watch()
   end
@@ -864,7 +597,7 @@ local function start_watch(settings)
       if not result then return failure('sync', 'Invalid sync result', next) end
       healthy('sync')
       local handled, err = pcall(function()
-        if mirror then mirror.synced(vim.json.decode(body).sessions) end
+        if mirror then mirror.synced(vim.json.decode(body).sessions, top_sessions()) end
         handle_sync(result)
         check_stranded()
       end)
@@ -888,8 +621,6 @@ local function start_watch(settings)
   step_receive = function()
     launch('receive', function(output)
       local messages = page(output)
-      if messages then watch_receives = watch_receives + 1 end
-      wake()
       if not messages then return failure('wait', 'Invalid helper message array', step_receive) end
       local count = new_count(messages)
       newest_seen = newest_id(messages)
@@ -911,7 +642,6 @@ local function start_watch(settings)
     if polling then return later(M._timing.poll_ms, step_receive) end
     local start = vim.uv.hrtime()
     launch('wait', function(output)
-      wake()
       local elapsed = elapsed_ms(start)
       local status = wait_status(output)
       if status == 'ready' then
@@ -928,7 +658,6 @@ local function start_watch(settings)
       if watch.fast_empties >= fast_limit then return unsupported(unsupported_message) end
       then_sync(function() later(M._timing.retry_ms, step_wait) end)
     end, function(reason)
-      wake()
       if watch.refresh then return step_wait() end
       if reason:find('unknown command', 1, true) then
         return unsupported('Watch stopped (helper ' .. settings.helper .. ' does not support waiting)')
@@ -980,24 +709,6 @@ local watch_reports = {
   off = 'Watch off',
 }
 
-local function register_app_tools()
-  local registry = require('straps.registry')
-  for name, tool in pairs(app_tools) do
-    local existing = registry.get('tool.' .. name)
-    assert(not existing or tool.identity and existing.identity == tool.identity,
-      'tool.' .. name .. ' already exists; refusing to replace registry permissions')
-  end
-  for name, tool in pairs(app_tools) do
-    if not registry.get('tool.' .. name) then
-      local entry = registry.define({
-        name = 'tool.' .. name, kind = 'tool', capability = 'agent_tool', doc = tool.doc, write = true,
-        input_schema = { type = 'object', properties = tool.properties, required = tool.required, additionalProperties = false },
-        source = "return function(input, ctx) return require('straps_messenger')." .. name .. '(input, ctx) end',
-      }, { scope = 'global' })
-      tool.identity = entry.identity
-    end
-  end
-end
 M.defaults = { helper = 'straps-message-client', state = vim.fn.stdpath('state') .. '/straps-messenger' }
 
 local function absolute(value)
@@ -1009,8 +720,6 @@ function M.setup(opts)
   assert(absolute(opts.helper) or type(opts.helper) == 'string' and opts.helper ~= '' and not opts.helper:find('[/%z]'),
     'helper must be an absolute path or a command name on PATH')
   assert(absolute(opts.state), 'state must be an absolute path')
-  assert(opts.agent_drafts == nil or type(opts.agent_drafts) == 'boolean', 'agent_drafts must be boolean')
-  assert(opts.agent_messages == nil or type(opts.agent_messages) == 'boolean', 'agent_messages must be boolean')
   assert(opts.watch == nil or type(opts.watch) == 'boolean', 'watch must be boolean')
   assert(opts.session_sync == nil or type(opts.session_sync) == 'boolean', 'session_sync must be boolean')
   if opts.session_sync then
@@ -1026,23 +735,9 @@ function M.setup(opts)
       'inbound_sessions requires a Straps revision with steering.deliver, steering.stranded_phone and loop.can_start')
   end
   vim.fn.mkdir(vim.fn.fnamemodify(opts.state, ':h'), 'p')
-  if opts.agent_drafts then
-    local registry = require('straps.registry')
-    local existing = registry.get('tool.messenger_draft')
-    assert(not existing or (registered_tool and existing.identity == registered_tool.identity),
-      'tool.messenger_draft already exists; refusing to replace registry permissions')
-    if not existing then registered_tool = registry.define({
-      name = 'tool.messenger_draft', kind = 'tool', capability = 'agent_tool',
-      doc = 'Open a message draft for a human. Does not send or run a helper.',
-      input_schema = { type = 'object', properties = { text = { type = 'string' }, reply_to = { type = 'string' } }, required = { 'text' }, additionalProperties = false },
-      source = tool_source,
-    }, { scope = 'global' }) end
-  end
-  if opts.agent_messages then register_app_tools() end
   local previous, was_active = config, inbound.state == 'active'
   config = {
-    helper = opts.helper, state = opts.state, agent_drafts = opts.agent_drafts == true,
-    agent_messages = opts.agent_messages == true, watch = opts.watch == true,
+    helper = opts.helper, state = opts.state, watch = opts.watch == true,
     inbound_sessions = opts.inbound_sessions == true, session_sync = opts.session_sync == true,
   }
   if mirror and config.session_sync and config.helper == previous.helper and config.state == previous.state then
@@ -1070,12 +765,15 @@ function M.setup(opts)
         return inbound.state == 'active'
       end,
       run = function(command, input, done, failed) run(command, input, done, settings, nil, nil, failed) end,
-      id = random_id, title = sender_title, thread = thread_id, warn = warn,
+      id = random_id, title = sender_title, thread = thread_id, valid_id = valid_id, warn = warn,
       refresh = function()
         if watch.refresh then return end
         watch.refresh = true
         if watch.command == 'wait' and watch.process then pcall(watch.process.kill, watch.process, 9) end
       end,
+    })
+    vim.api.nvim_create_autocmd('User', {
+      group = inbound_group, pattern = 'StrapsStatusChanged', callback = function(args) mirror.changed(args.data.bufnr) end,
     })
     require('straps.relay').set(mirror)
   end

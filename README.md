@@ -4,7 +4,7 @@ Follow [Straps](https://github.com/ducharmemp/straps) sessions from your paired 
 
 **straps-suite turns on `session_sync` for existing pairs, so anyone with access to the paired app can read secrets in permission reviews and grant the permissions you can grant in Neovim.** To keep reviews on the computer, set `extensions.messenger.session_sync = false` before upgrading.
 
-The app refreshes while you keep it in the foreground. Each loaded session buffer, including a subagent's, gets a separate conversation. Reopening a transcript starts a new conversation. Use the controls on a request to answer it. Straps accepts the first valid answer from either device. Ordinary chat cannot approve a tool call.
+The app refreshes while you keep it in the foreground. Each loaded session buffer gets a separate conversation. For subagents, sync sends the parent conversation's ID and title and the subagent's last known run status. Reopening a transcript starts a new conversation. Use the controls on a request to answer it. Straps accepts the first valid answer from either device. Ordinary chat cannot approve a tool call.
 
 For messages outside a session, use `:MessengerDraft` and `:MessengerReceive`. With `watch = true`, Neovim notifies you when a message arrives in `:MessengerInbox`.
 
@@ -118,7 +118,7 @@ If the phone does not show **Paired** after the machine printed its number, dele
 
 1. With straps-suite, keep the default `session_sync = true`. For a standalone install, pass `{ session_sync = true }` to `require('straps_messenger').setup()`.
 2. Ask a Straps session to use `ask_user` to offer two choices. Open the app and select a choice on the question.
-3. Check that Neovim closes the prompt and the agent receives your answer. No `agent_tool` grant is required for sync.
+3. Check that Neovim closes the prompt and the agent receives your answer.
 
 ## Pair another machine
 
@@ -156,13 +156,11 @@ The flake has no Nixvim module; Nixvim users get the extension through straps-su
 ## Configuration
 
 - `session_sync = true` turns on `inbound_sessions` and shares session messages and requests with the paired app. Off by default in a standalone install. straps-suite turns it on.
-- `agent_messages = true` registers the legacy tools `message_app` and `ask_app`. Both the suite and standalone installs leave them off. See `:help straps-messenger-agent-tools`.
-- `agent_drafts = true` registers `messenger_draft`, which opens a draft for you to review and sends nothing. Off by default; straps-suite turns it on.
 - `watch = true` keeps a request waiting on the relay while Neovim runs and notifies you when messages arrive. Off by default. It needs the relay and helper from the release that added it, or a later one.
 - `inbound_sessions = true` without `session_sync` lets the phone start or steer open top-level sessions without sending their chat or reviews to the phone. It runs nothing until you pair the machine. To disable phone input, set both options to false.
 - `helper` and `state` override the helper command and the state directory.
 
-See `:help straps-messenger` for every option, command and agent tool.
+See `:help straps-messenger` for every option and command.
 
 ## Upgrading
 
@@ -176,7 +174,7 @@ Update the parts in this order. An older Android app rejects version 3 messages 
 
 With straps-suite through Nixvim or `trynix`, update the suite instead of steps 3 and 4; the suite updates the helper, Straps and the extension together. If you installed the helper with `nix profile` for the setup steps, also run `nix profile upgrade straps-message-client`.
 
-The relay stores messages as encrypted bytes that it does not parse. The helper's `sync` command, which publishes the session list for the phone, needs the relay from the release that added the [latest slot](PROTOCOL.md#relay-latest-slot), the relay's overwritable store for the session list; check it with the probe in [Registry upgrades and recovery](relay/README.md#registry-upgrades-and-recovery). With an older relay, the phone receives no session list and `:MessengerWatch` reports "Phone sessions: relay_unsupported". To run an older helper again, follow the state edits in [the helper README](rust/README.md#secret-handling-and-durable-state). The extension's `watch` option needs the relay and helper from the release that added it, or a later one; with an older relay or helper, watch stops and `ask_app` receives about once a second. `straps-message-client` with no arguments prints a usage line that lists `wait` when the helper supports waiting; with straps-suite through Nixvim or `trynix`, this checks the helper on your shell's PATH, not the one the suite gives Neovim; to check that one, run `:!straps-message-client` inside Neovim. To check that the relay and its proxy support waiting, close Neovim on the paired machine so that no watch or `ask_app` receives during the check, then run this in bash there; it reads the pairing from the helper's state and sends one waiting read on the editor's receive route:
+The relay stores messages as encrypted bytes that it does not parse. The helper's `sync` command, which publishes the session list for the phone, needs the relay from the release that added the [latest slot](PROTOCOL.md#relay-latest-slot), the relay's overwritable store for the session list; check it with the probe in [Registry upgrades and recovery](relay/README.md#registry-upgrades-and-recovery). With an older relay, the phone receives no session list and `:MessengerWatch` reports "Phone sessions: relay_unsupported". To run an older helper again, follow the state edits in [the helper README](rust/README.md#secret-handling-and-durable-state). The extension's `watch` option needs the relay and helper from the release that added it, or a later one. If waiting fails because the relay or helper lacks support, watch stops unless `inbound_sessions` can check for messages every 60 seconds. `straps-message-client` with no arguments prints a usage line that lists `wait` when the helper supports waiting; with straps-suite through Nixvim or `trynix`, this checks the helper on your shell's PATH, not the one the suite gives Neovim; to check that one, run `:!straps-message-client` inside Neovim. To check that the relay and its proxy support waiting, close Neovim on the paired machine so that watch cannot receive messages during the check, then run this in bash there; it reads the pairing from the helper's state and sends one waiting read on the editor's receive route:
 
 ```sh
 state="$(nvim --clean --headless +'lua io.write(vim.fn.stdpath("state"))' +q)/straps-messenger"
@@ -195,7 +193,7 @@ Verify phone messages to sessions: with `inbound_sessions` on, open a Straps ses
 
 ## Documentation
 
-`:help straps-messenger` covers commands, options, agent tools, data and privacy, and troubleshooting. [PROTOCOL.md](PROTOCOL.md) specifies the message and pairing protocols. `lua/straps_messenger/` holds the Neovim extension. `relay/` holds the relay, a message queue backed by Apache Kvrocks; [its README](relay/README.md) covers relay operation. `rust/` holds the helper; [its README](rust/README.md) covers every helper command.
+`:help straps-messenger` covers commands, options, data and privacy, and troubleshooting. [PROTOCOL.md](PROTOCOL.md) specifies the message and pairing protocols. `lua/straps_messenger/` holds the Neovim extension. `relay/` holds the relay, a message queue backed by Apache Kvrocks; [its README](relay/README.md) covers relay operation. `rust/` holds the helper; [its README](rust/README.md) covers every helper command.
 
 ## Development
 

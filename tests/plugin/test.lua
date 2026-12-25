@@ -66,8 +66,7 @@ choice = 'Cancel'
 check(#calls() == 1 and calls()[1].argv[3] == 'retry', 'bare helper name resolved through PATH')
 vim.fn.delete(state .. '/calls')
 vim.fn.delete(bin, 'rf')
-messenger.setup({ helper = helper, state = state, agent_drafts = false })
-check(not pcall(messenger.agent_draft, { text = 'agent' }), 'agent disabled')
+messenger.setup({ helper = helper, state = state })
 vim.cmd('MessengerDraft hello')
 local draft = vim.api.nvim_get_current_buf()
 vim.api.nvim_buf_set_lines(draft, 0, -1, false, { 'full first', 'full second' })
@@ -182,26 +181,6 @@ check(lines[3] == 'saved before timeout', 'saved inbox shown after timeout')
 local recovery_calls = calls()
 check(#recovery_calls == first_call + 1 and vim.deep_equal(recovery_calls[first_call + 1].argv, { '--state', state, 'inbox' }),
   'recovery uses the original local inbox and does not retry receive')
-local definition
-package.loaded['straps.registry'] = {
-  get = function() return definition end,
-  define = function(spec, opts)
-    definition = spec
-    definition.identity = 42
-    check(opts.scope == 'global', 'explicit global tool scope')
-    return vim.deepcopy(definition)
-  end,
-}
-messenger.setup({ helper = helper, state = state, agent_drafts = true })
-check(definition.name == 'tool.messenger_draft' and definition.capability == 'agent_tool', 'tool declares unknown-tool permission classification')
-local before = #calls()
-local result = assert(load(definition.source))()({ text = 'agent draft' })
-check(result:find('No message was sent.', 1, true) ~= nil and #calls() == before, 'agent draft never calls helper')
-check(pcall(messenger.setup, { helper = helper, state = state, agent_drafts = true }), 'repeat enabled setup')
-definition.identity = 43
-check(not pcall(messenger.setup, { helper = helper, state = state, agent_drafts = true }), 'tool collision refused')
-messenger.setup({ helper = helper, state = state, agent_drafts = false })
-check(not pcall(messenger.agent_draft, { text = 'disabled again' }), 'existing tool disabled on reconfiguration')
 mode('normal')
 vim.fn.delete(state .. '/calls')
 local function commands()

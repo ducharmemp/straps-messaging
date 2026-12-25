@@ -71,15 +71,64 @@ function M.new(io)
     end
   end
 
-  function adapter.synced(sessions)
+  local reported = {}
+  local function enqueue(buf, event, address)
+    queue[#queue + 1] = { buf = buf, thread = address.thread, title = address.title, parts = frames(event, io.id()), next = 1 }
+  end
+
+  local function live(buf)
+    return type(buf) == 'number' and buf > 0 and vim.api.nvim_buf_is_loaded(buf) and vim.b[buf].straps_session == true
+  end
+
+  local function reconcile(buf, seen, registering)
+    if not live(buf) or seen[buf] then return end
+    seen[buf] = true
+    local parent, last = vim.b[buf].straps_parent, reported[buf]
+    local id, title
+    if live(parent) then
+      reconcile(parent, seen, registering)
+      id, title = io.thread(parent), io.title(parent)
+    elseif last then
+      id, title = last.parent, last.text
+    else
+      return
+    end
+    local thread = io.thread(buf)
+    if thread == id or not io.valid_id(id) then return end
+    local state = vim.b[buf].straps_status
+    local status = state == 'running' and 'working' or state == 'idle' and 'idle' or 'unknown'
+    local event = { kind = 'subagent', parent = id, text = title, status = status }
+    if vim.deep_equal(last, event) then return end
+    enqueue(buf, event, { thread = thread, title = io.title(buf) })
+    reported[buf] = event
+    if not registering and not registered[thread] then io.refresh() end
+  end
+
+  function adapter.register(bufs, synced)
+    local seen = {}
+    for _, buf in ipairs(bufs) do reconcile(buf, seen, not synced) end
+    for buf in pairs(reported) do if not seen[buf] then reported[buf] = nil end end
+  end
+
+  function adapter.synced(sessions, bufs)
     registered = {}
     for _, session in ipairs(sessions) do registered[session.thread_id] = true end
+    adapter.register(bufs, true)
+    drain()
+  end
+
+  function adapter.changed(buf)
+    if not live(buf) or not io.active() then return end
+    reconcile(buf, {})
     drain()
   end
 
   local function publish(buf, event, address)
-    address = address or { buf = buf, thread = io.thread(buf), title = io.title(buf) }
-    queue[#queue + 1] = { buf = buf, thread = address.thread, title = address.title, parts = frames(event, io.id()), next = 1 }
+    if not address then
+      reconcile(buf, {})
+      address = { buf = buf, thread = io.thread(buf), title = io.title(buf) }
+    end
+    enqueue(buf, event, address)
     if not registered[address.thread] then io.refresh() end
     drain()
     return address
