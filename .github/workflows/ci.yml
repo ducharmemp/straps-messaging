@@ -20,7 +20,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: ducharmemp/straps
-          ref: 0661ca84d55e30cc49cc1b3edf868ccc88cd671e
+          ref: 0704ecb53698debee302fe6fe0e3710ce46d6432
           path: .straps
       - uses: cachix/install-nix-action@v31
       - name: Run extension specs
