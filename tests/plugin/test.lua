@@ -51,10 +51,16 @@ vim.system = function(argv) spawned = argv; error('intercepted') end
 messenger.setup()
 vim.cmd('MessengerInbox')
 vim.system = system
+messenger.setup({ helper = '/nonexistent/helper', state = state })
+vim.cmd('MessengerInbox')
+check(vim.startswith(notifications[#notifications], 'straps-messenger: Cannot start helper: ENOENT'), 'a missing helper is reported without a source location')
 check(vim.deep_equal(spawned, { 'straps-message-client', '--state', vim.fn.stdpath('state') .. '/straps-messenger', 'inbox' }),
   'default helper name and state directory')
 check(vim.fn.isdirectory(vim.fn.stdpath('state')) == 1, 'setup creates the state parent')
 check(vim.fn.isdirectory(vim.fn.stdpath('state') .. '/straps-messenger') == 0, 'setup leaves state creation to the helper')
+for _, name in ipairs({ 'Draft', 'Inbox', 'Receive', 'Reply', 'Retry', 'Send', 'Watch' }) do
+  check(vim.startswith(vim.api.nvim_get_commands({})['Messenger' .. name].definition, 'straps-messenger: '), 'Messenger' .. name .. ' has a description')
+end
 local bin = vim.fn.tempname()
 vim.fn.mkdir(bin, 'p')
 vim.uv.fs_symlink(helper, bin .. '/fake-message-client')
@@ -129,7 +135,7 @@ check(vim.json.decode(lines[1]).id == id(1) and lines[3] == '' and prefixes[3] =
 check(vim.json.decode(lines[5]).id == id(2) and lines[7] == 'before\0after' and prefixes[7] == '│ ',
   'NUL text stored as literal buffer content and prefixed for display')
 check(vim.json.decode(lines[9]).id == id(7) and lines[11] == 'surviving record' and #lines == 11, 'invalid rows omitted without hiding valid rows')
-check(notifications[#notifications] == 'Skipped invalid helper messages', 'invalid rows reported')
+check(notifications[#notifications] == 'straps-messenger: Skipped invalid helper messages', 'invalid rows reported')
 mode('paged')
 local function page_ids(command)
   local page = received(command)
@@ -150,17 +156,17 @@ check(vim.deep_equal(page_call.argv, { '--state', state, 'inbox', '16' }) and pa
 check(vim.deep_equal(received('MessengerInbox 20'), { '' }), 'empty page opens scratch')
 local previous_calls = #calls()
 done('MessengerInbox -1')
-check(#calls() == previous_calls and notifications[#notifications] == 'Inbox offset must be a nonnegative decimal integer',
+check(#calls() == previous_calls and notifications[#notifications] == 'straps-messenger: Inbox offset must be a nonnegative decimal integer',
   'invalid offset rejected without starting helper')
 mode('invalid')
 done('MessengerReceive')
-check(notifications[#notifications] == 'Invalid helper message array', 'invalid array rejected')
+check(notifications[#notifications] == 'straps-messenger: Invalid helper message array', 'invalid array rejected')
 mode('error')
 done('MessengerReceive')
 check(notifications[#notifications]:find('Helper failed (7): fake failure', 1, true) ~= nil, 'helper error reported')
 mode('large')
 done('MessengerReceive')
-check(notifications[#notifications] == 'Helper output exceeded limit or stream failed', 'bounded output')
+check(notifications[#notifications] == 'straps-messenger: Helper output exceeded limit or stream failed', 'bounded output')
 mode('timeout')
 local system = vim.system
 local timeouts = {}
@@ -233,7 +239,7 @@ end
 local function since() return vim.list_slice(notifications, first_note) end
 local function arrivals()
   local result = {}
-  for _, text in ipairs(since()) do if text:find('new message(s)', 1, true) then result[#result + 1] = text end end
+  for _, text in ipairs(since()) do if text:find('new messages?%.') then result[#result + 1] = text end end
   return result
 end
 local function report()
@@ -244,7 +250,7 @@ local windows = #vim.api.nvim_list_wins()
 watching({ 'ready' }, { 'page' })
 wait_for(function() return calls_of('wait') == 2 end)
 check(vim.deep_equal(vim.list_slice(commands(), 1, 4), { 'inbox', 'wait', 'receive', 'wait' }), 'watch runs inbox, wait, receive, then waits again')
-check(#since() == 1 and since()[1] == '2 new message(s). Run :MessengerInbox' and levels[first_note] == vim.log.levels.INFO,
+check(#since() == 1 and since()[1] == 'straps-messenger: 2 new messages. Run :MessengerInbox' and levels[first_note] == vim.log.levels.INFO,
   'one INFO notification counts messages newer than the newest seen')
 check(#vim.api.nvim_list_wins() == windows, 'watch opens no window')
 unwatch()
@@ -267,7 +273,7 @@ unwatch()
 messenger._timing.retry_ms = 50
 watching({ 'fast', 'fast', 'ready', 'fast' }, { 'page' })
 wait_for(function() return calls_of('wait') == 5 end)
-check(report() == 'Watch running' and #arrivals() == 1, 'a ready wait resets the fast empty count')
+check(report() == 'straps-messenger: Watch running' and #arrivals() == 1, 'a ready wait resets the fast empty count')
 unwatch()
 watching({ 'ready' }, { 'held-page' })
 wait_for(function() return calls_of('receive') == 1 end)
@@ -383,36 +389,36 @@ check(vim.deep_equal(vim.list_slice(commands(), 1, 3), { 'inbox', 'inbox', 'wait
 unwatch()
 watching({ 'ready' }, { 'garbage', 'garbage', 'garbage' })
 wait_for(function() return #since() == 1 end)
-check(since()[1] == 'Watch retrying after errors: Invalid helper message array', 'a receive result that is not a list counts as an error')
+check(since()[1] == 'straps-messenger: Watch retrying after errors: Invalid helper message array', 'a receive result that is not a list counts as an error')
 check(calls_of('wait') == 1 and calls_of('receive') == 3, 'a receive result that is not a list retries receive')
 unwatch()
 watching({ 'ready', 'block' }, { 'error', 'one' }, { 'empty' })
 wait_for(function() return #arrivals() == 1 and calls_of('wait') == 2 end)
-check(arrivals()[1] == '1 new message(s). Run :MessengerInbox' and vim.deep_equal(vim.list_slice(commands(), 1, 5), { 'inbox', 'wait', 'receive', 'receive', 'wait' }),
+check(arrivals()[1] == 'straps-messenger: 1 new message. Run :MessengerInbox' and vim.deep_equal(vim.list_slice(commands(), 1, 5), { 'inbox', 'wait', 'receive', 'receive', 'wait' }),
   'a failed receive is retried before the next wait, so messages it saved are announced')
 unwatch()
 watching({ 'fast', 'fast', 'fast' })
 wait_for(function() return #since() == 1 end)
 vim.wait(500)
 check(calls_of('wait') == 3 and #since() == 1, 'three fast empty waits stop watch with one notification')
-check(report() == 'Watch stopped (relay or helper does not support waiting)', 'MessengerWatch reports the unsupported stop')
+check(report() == 'straps-messenger: Watch stopped (relay or helper does not support waiting)', 'MessengerWatch reports the unsupported stop')
 unwatch()
 watching({ 'fast', 'fast', 'slow', 'fast', 'fast' })
 wait_for(function() return calls_of('wait') == 6 end)
 check(#since() == 0, 'a slow empty resets the fast empty count')
-check(report() == 'Watch running', 'MessengerWatch reports a running watch')
+check(report() == 'straps-messenger: Watch running', 'MessengerWatch reports a running watch')
 unwatch()
 watching({ 'unknown' })
 wait_for(function() return #since() == 1 end)
 vim.wait(500)
-check(calls_of('wait') == 1 and since()[1] == 'Watch stopped (helper ' .. helper .. ' does not support waiting)',
+check(calls_of('wait') == 1 and since()[1] == 'straps-messenger: Watch stopped (helper ' .. helper .. ' does not support waiting)',
   'an old helper stops watch after one wait with a notification naming the helper')
-check(report() == 'Watch stopped (relay or helper does not support waiting)', 'MessengerWatch reports the old helper stop')
+check(report() == 'straps-messenger: Watch stopped (relay or helper does not support waiting)', 'MessengerWatch reports the old helper stop')
 unwatch()
-check(report() == 'Watch off', 'MessengerWatch reports watch off after setup without watch')
+check(report() == 'straps-messenger: Watch off', 'MessengerWatch reports watch off after setup without watch')
 watching({ 'fast', 'fast', 'error', 'fast', 'fast' })
 wait_for(function() return calls_of('wait') == 6 end)
-check(#since() == 0 and report() == 'Watch running', 'an error resets the fast empty count')
+check(#since() == 0 and report() == 'straps-messenger: Watch running', 'an error resets the fast empty count')
 unwatch()
 messenger._timing.backoff_ms = 10000
 watching({ 'error', 'error', 'fast', 'error' })
@@ -434,7 +440,7 @@ unwatch()
 messenger._timing.backoff_ms = 50
 watching({ 'error', 'error', 'error', 'error', 'slow' })
 wait_for(function() return calls_of('wait') == 6 end)
-check(#since() == 1 and report() == 'Watch running', 'the retrying notice fires once and a slow empty returns watch to running')
+check(#since() == 1 and report() == 'straps-messenger: Watch running', 'the retrying notice fires once and a slow empty returns watch to running')
 unwatch()
 messenger._timing.backoff_ms = 10000
 watching({ 'error', 'error', 'error' })
@@ -442,7 +448,7 @@ wait_for(function() return #since() == 1 end)
 vim.wait(500)
 check(calls_of('wait') == 3 and #since() == 1 and since()[1]:find('Watch retrying after errors', 1, true),
   'the third consecutive error notifies once and backs off')
-check(report() == 'Watch retrying after errors', 'MessengerWatch reports the retrying state')
+check(report() == 'straps-messenger: Watch retrying after errors', 'MessengerWatch reports the retrying state')
 unwatch()
 watching({ 'ready' }, { 'error', 'error', 'error', 'error', 'error', 'error' })
 wait_for(function() return #since() == 1 end)
@@ -457,7 +463,7 @@ sequence('inbox', { 'one' })
 messenger.setup({ helper = helper, state = state, watch = true })
 wait_for(function() return calls_of('wait') == 5 end)
 wait_for(function() return not alive(stale) end)
-check(#since() == 0 and alive(pids_of('wait')[5]) and report() == 'Watch running', 'setup restarts watch with one live wait and reset counts')
+check(#since() == 0 and alive(pids_of('wait')[5]) and report() == 'straps-messenger: Watch running', 'setup restarts watch with one live wait and reset counts')
 check(#vim.api.nvim_get_autocmds({ event = 'VimLeavePre', group = 'straps_messenger.watch' }) == 1, 'repeated setup keeps one exit handler')
 vim.api.nvim_exec_autocmds('VimLeavePre', {})
 local live = pids_of('wait')[5]
@@ -504,7 +510,7 @@ vim.system = system
 wait_for(function() return calls_of('receive') == 1 end)
 killed:kill(9)
 wait_for(function() return #notifications > before_kill end)
-check(notifications[#notifications] == 'Helper stopped by signal 9', 'a killed helper reports its signal')
+check(notifications[#notifications] == 'straps-messenger: Helper stopped by signal 9', 'a killed helper reports its signal')
 mode('normal')
 vim.fn.delete(state, 'rf')
 print('MESSENGER_ASSERTIONS=' .. count)

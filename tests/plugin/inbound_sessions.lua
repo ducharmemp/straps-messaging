@@ -180,7 +180,7 @@ local receive = next_call('receive')
 finish(receive, vim.json.encode({ record(90, nil, 'v1 quiet') }))
 local after_receive = next_call('sync')
 settle()
-check(noted('new message(s)') == 0, 'with watch off, a receive shows no new-message notice')
+check(noted('new message') == 0, 'with watch off, a receive shows no new-message notice')
 check(listed(after_receive, a).title == 'Alpha renamed', 'a ready wait runs receive then sync, and a title change reaches it')
 
 local alpha_path = vim.api.nvim_buf_get_name(a)
@@ -313,7 +313,7 @@ settle()
 check(noted('other Neovims hold the first 64: Alpha renamed') == 1, 'cut notifies once per change')
 finish(to_sync(), sync_output({ stale_seq = 2, pruned_new = 3 }))
 settle()
-check(noted('2 phone message(s) dropped as repeats') == 1 and noted('3 unread phone message(s) were pruned') == 1,
+check(noted('straps-messenger: 2 phone messages dropped as repeats') == 1 and noted('3 unread phone messages pruned') == 1,
   'stale_seq and pruned_new notify')
 
 local failing = to_sync()
@@ -583,7 +583,7 @@ finish(plain_wait, vim.json.encode({ status = 'ready' }))
 finish(next_call('receive'), vim.json.encode({ record(20, nil, 'v1 one'), record(21, alpha_thread), record(22, nil, 'v1 two') }))
 local plain_wait2 = next_call('wait')
 check(open('sync') == nil and plain_wait2 ~= nil, 'with watch on, a too-old helper keeps the watch without sync')
-check(noted('2 new message(s)') == 1, 'the notice counts only records without thread_id')
+check(noted('2 new messages. Run') == 1, 'the notice counts only records without thread_id')
 
 setup({ watch = true })
 finish(next_call('inbox'), vim.json.encode({ record(30, nil) }))
@@ -594,14 +594,14 @@ for n = 50, 35, -1 do page[#page + 1] = record(n, alpha_thread) end
 finish(next_call('receive'), vim.json.encode(page))
 finish(next_call('sync'), sync_output())
 settle()
-check(noted('new message(s)') == 1, 'a full page of session messages shows no notice')
+check(noted('new message') == 1, 'a full page of session messages shows no notice')
 finish(next_call('wait'), vim.json.encode({ status = 'ready' }))
 local mixed = {}
 for n = 80, 65, -1 do mixed[#mixed + 1] = record(n, n % 2 == 0 and alpha_thread or nil) end
 finish(next_call('receive'), vim.json.encode(mixed))
 finish(next_call('sync'), sync_output())
 settle()
-check(noted('8+ new message(s)') == 1, 'a full mixed page counts records without thread_id and marks the page full')
+check(noted('8+ new messages. Run') == 1, 'a full mixed page counts records without thread_id and marks the page full')
 finish(next_call('wait'), 'straps-message-client: unknown command', 1)
 local polled = next_call('receive')
 check(messenger.status() == 'watch_unsupported', 'unsupported watch reports watch_unsupported')

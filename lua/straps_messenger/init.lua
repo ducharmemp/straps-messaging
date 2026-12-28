@@ -22,12 +22,18 @@ local session_limit = 64
 local title_limit = 256
 M._timing = { retry_ms = 1000, backoff_ms = 30000, fast_ms = 1000, unpaired_ms = 60000, poll_ms = 60000 }
 
-local function notify(message)
-  vim.notify(message, vim.log.levels.ERROR, { title = 'Messenger' })
+local function announce(message, level)
+  vim.notify('straps-messenger: ' .. message, level, { title = 'Messenger' })
 end
 
-local function warn(message)
-  vim.notify(message, vim.log.levels.WARN, { title = 'Messenger' })
+local function notify(message) announce(message, vim.log.levels.ERROR) end
+
+local function warn(message) announce(message, vim.log.levels.WARN) end
+
+local function inform(message) announce(message, vim.log.levels.INFO) end
+
+local function counted(count, noun)
+  return count .. ' ' .. noun .. (tostring(count) == '1' and '' or 's')
 end
 
 local function valid_text(text)
@@ -54,7 +60,7 @@ end
 local function run(command, input, done, settings, offset, on_timeout, on_error)
   on_error = on_error or notify
   settings = settings or config
-  if not settings then return notify('Call setup first') end
+  if not settings then return notify("Call require('straps_messenger').setup() first") end
   local chunks, bytes, failed = {}, 0, false
   local process
   local function output(err, data)
@@ -97,7 +103,11 @@ local function run(command, input, done, settings, offset, on_timeout, on_error)
       done(table.concat(chunks))
     end)
   end)
-  if not ok then on_error('Cannot start helper: ' .. tostring(result)); return end
+  if not ok then
+    local reason = tostring(result):gsub('^vim/_core/system:%d+: ', ''):gsub('^[^\n:]-vim/_system%.lua:%d+: ', '')
+    on_error('Cannot start helper: ' .. reason)
+    return
+  end
   process = result
   return process
 end
@@ -119,7 +129,7 @@ local function send_text(text, reply_to)
   local settings = config
   vim.ui.select({ 'Cancel', 'Send' }, { prompt = 'Send this full message?\n' .. text }, function(choice)
     if choice ~= 'Send' then return end
-    run('send', vim.json.encode(body), function() vim.notify('Message sent', vim.log.levels.INFO) end, settings)
+    run('send', vim.json.encode(body), function() inform('Message sent') end, settings)
   end)
 end
 
@@ -455,11 +465,11 @@ local function handle_sync(result)
     end
   end
   if type(result.stale_seq) == 'number' and result.stale_seq > 0 then
-    warn(result.stale_seq .. ' phone message(s) dropped as repeats. Either the pairing was imported again after'
+    warn(counted(result.stale_seq, 'phone message') .. ' dropped as repeats. Either the pairing was imported again after'
       .. ' the app lost its state (pair again), or the relay served old records (for example from a restored backup).')
   end
   if type(result.pruned_new) == 'number' and result.pruned_new > 0 then
-    warn(result.pruned_new .. ' unread phone message(s) were pruned from the full inbox.')
+    warn(counted(result.pruned_new, 'unread phone message') .. ' pruned from the full inbox.')
   end
   for _, item in ipairs(result.undeliverable) do
     local record = type(item) == 'table' and item.record
@@ -626,7 +636,7 @@ local function start_watch(settings)
       newest_seen = newest_id(messages)
       healthy('wait')
       if count and settings.watch then
-        vim.notify(count .. ' new message(s). Run :MessengerInbox', vim.log.levels.INFO, { title = 'Messenger' })
+        inform(counted(count, 'new message') .. '. Run :MessengerInbox')
       end
       if not count and not polling then
         return then_sync(function() later(M._timing.retry_ms, step_wait) end)
@@ -788,8 +798,8 @@ function M.setup(opts)
     start_watch(config)
   end
   local commands = {
-    MessengerDraft = { function(args) draft(args.args ~= '' and args.args or ' ') end, { nargs = '?' } },
-    MessengerReply = { function(args) draft(' ', args.args) end, { nargs = 1 } },
+    MessengerDraft = { function(args) draft(args.args ~= '' and args.args or ' ') end, { nargs = '?', desc = 'open a message draft' } },
+    MessengerReply = { function(args) draft(' ', args.args) end, { nargs = 1, desc = 'draft a reply to a message' } },
     MessengerSend = { function(args)
       if args.range > 0 then
         send_text(table.concat(vim.api.nvim_buf_get_lines(0, args.line1 - 1, args.line2, false), '\n'),
@@ -799,28 +809,29 @@ function M.setup(opts)
         if draft_buffers[buf] == nil then return notify('Select lines or open MessengerDraft first') end
         send_text(table.concat(vim.api.nvim_buf_get_lines(buf, 0, -1, false), '\n'), draft_buffers[buf] or nil)
       end
-    end, { range = true } },
-    MessengerReceive = { function() receive('receive') end, {} },
+    end, { range = true, desc = 'confirm and send the range or the current draft' } },
+    MessengerReceive = { function() receive('receive') end, { desc = 'fetch new messages' } },
     MessengerWatch = { function()
       activate()
       local report = watch_reports[watch.status]
       if config.inbound_sessions then report = report .. '. Phone sessions: ' .. M.status() end
-      vim.notify(report, vim.log.levels.INFO, { title = 'Messenger' })
-    end, {} },
+      inform(report)
+    end, { desc = 'report the state of the message watch' } },
     MessengerInbox = { function(args)
       if args.args == '' then return receive('inbox') end
       if not args.args:match('^[0-9]+$') then return notify('Inbox offset must be a nonnegative decimal integer') end
       receive('inbox', args.args)
-    end, { nargs = '?' } },
+    end, { nargs = '?', desc = 'list saved messages, from an optional offset' } },
     MessengerRetry = { function()
       local settings = config
       vim.ui.select({ 'Cancel', 'Retry' }, { prompt = 'Retry previously approved pending messages?' }, function(choice)
-        if choice == 'Retry' then run('retry', '', function() vim.notify('Retry finished', vim.log.levels.INFO) end, settings) end
+        if choice == 'Retry' then run('retry', '', function() inform('Retry finished') end, settings) end
       end)
-    end, {} },
+    end, { desc = 'confirm and resubmit pending messages' } },
   }
   for name, spec in pairs(commands) do
     spec[2].force = true
+    spec[2].desc = 'straps-messenger: ' .. spec[2].desc
     vim.api.nvim_create_user_command(name, spec[1], spec[2])
   end
 end

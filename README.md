@@ -111,7 +111,7 @@ If the phone does not show **Paired** after the machine printed its number, dele
 ### Send a message from Neovim
 
 1. Install Straps and the extension: [straps-suite](https://github.com/ducharmemp/straps-suite) installs both; otherwise install [Straps](https://github.com/ducharmemp/straps) first and add a snippet from [Standalone install](#standalone-install).
-2. Run `:MessengerDraft Hello from Neovim`, then `:MessengerSend` in the draft split, and select `Send`. Neovim reports `Message sent`.
+2. Run `:MessengerDraft Hello from Neovim`, then `:MessengerSend` in the draft split, and select `Send`. Neovim reports `straps-messenger: Message sent`.
 3. Verify: tap `↻` (Refresh inbox) on the phone and find the message. Reply to it on the phone, then run `:MessengerReceive` in Neovim. A split shows the reply.
 
 ### Answer a session question
@@ -198,3 +198,7 @@ Verify phone messages to sessions: with `inbound_sessions` on, open a Straps ses
 ## Development
 
 See [CONTRIBUTING.md](CONTRIBUTING.md).
+
+## License
+
+MIT. See [LICENSE](LICENSE).

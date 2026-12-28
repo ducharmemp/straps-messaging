@@ -116,8 +116,8 @@ https://github.com/ducharmemp/straps-messaging#get-started. Then:
    with the text.
 2. Run `:MessengerSend` in that split. Neovim shows the full text and asks
    "Send this full message?". Select `Send`.
-3. Neovim reports "Message sent". Tap Refresh inbox on the phone and read the
-   message.
+3. Neovim reports "straps-messenger: Message sent". Tap Refresh inbox on the
+   phone and read the message.
 4. Reply on the phone, then run `:MessengerReceive`. A split lists the reply.
 5. With |straps-messenger-session_sync| on, ask a session to use `ask_user`
    to offer two choices. Select one on the phone. Check that the Neovim
@@ -206,8 +206,8 @@ session_sync    (boolean, default false; straps-suite sets true)
         messages, assistant prose, questions and permission reviews from
         each loaded session to the paired phone. Subagents participate.
         Reopening a transcript starts a new thread without sending history.
-        The helper saves a queued fragment on disk for retry when sync resumes.
-        Exiting Neovim can lose fragments still in its memory queue.
+        The helper saves a queued fragment on disk for retry when sync
+        resumes. Exiting Neovim can lose fragments still in its memory queue.
         Sync does not extend the relay's retention period.
 
         The app refreshes while in the foreground. Use the controls on a
@@ -219,7 +219,7 @@ session_sync    (boolean, default false; straps-suite sets true)
                                                    *straps-messenger-watch*
 watch           (boolean, default false)
         Keep a request waiting on the relay while Neovim runs, and receive
-        each message as it arrives. Each arrival shows "N new message(s). Run
+        each message as it arrives. Each arrival shows "N new messages. Run
         :MessengerInbox", with "N+" when the helper returned a full page of
         16; run |:MessengerInbox| to read them. N leaves out phone messages to
         sessions (|straps-messenger-inbound_sessions|), which go to their
@@ -252,7 +252,7 @@ inbound_sessions (boolean, default false; `session_sync` turns it on)
         check finds a pairing again.
 
         While it runs, the |straps-messenger-watch| loop runs even when
-        `watch` is false, but without "N new message(s)" notifications: with
+        `watch` is false, but without "N new messages" notifications: with
         `watch` false, check |:MessengerInbox| yourself. After each wait
         result the loop runs the helper's `sync` command. `sync` publishes the
         session list to the relay when the list changed or is 30 minutes old,
@@ -411,6 +411,10 @@ https://github.com/ducharmemp/straps-messaging/blob/main/PROTOCOL.md
 ==============================================================================
 8. TROUBLESHOOTING                          *straps-messenger-troubleshooting*
 
+Each notification from this extension starts with "straps-messenger: ", which
+the headings below omit. The noun is singular when N is 1. Straps sends the
+message that starts with "straps: ".
+
 "Cannot start helper: ..."
         Neovim cannot run `helper`. Put `straps-message-client` on `PATH`
         or set `helper` to its absolute path.
@@ -526,7 +530,7 @@ https://github.com/ducharmemp/straps-messaging/blob/main/PROTOCOL.md
         "another session holds their thread": two buffers hold the same
         thread ID; the phone lists the more recently focused one.
 
-"N unread phone message(s) were pruned from the full inbox."
+"N unread phone messages pruned from the full inbox."
         The inbox reached its limit while phone messages waited for their
         sessions. Read the rest with |:MessengerInbox|.
 
@@ -541,7 +545,7 @@ https://github.com/ducharmemp/straps-messaging/blob/main/PROTOCOL.md
         Straps added the text to the transcript and started no run. The
         next send includes it.
 
-"N phone message(s) dropped as repeats ..."
+"N phone messages dropped as repeats ..."
         The helper dropped phone messages whose sequence number it had
         already passed. Either the pairing document was imported again after
         the app lost its data (pair again), or the relay served old records,
