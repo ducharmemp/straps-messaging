@@ -4,7 +4,7 @@ Follow [Straps](https://github.com/ducharmemp/straps) sessions from your paired 
 
 **straps-suite turns on `session_sync` for existing pairs, so anyone with access to the paired app can read secrets in permission reviews and grant the permissions you can grant in Neovim.** To keep reviews on the computer, set `extensions.messenger.session_sync = false` before upgrading.
 
-The app refreshes while you keep it in the foreground. Each loaded session buffer gets a separate conversation. For subagents, sync sends the parent conversation's ID and title and the subagent's last known run status. Reopening a transcript starts a new conversation. Use the controls on a request to answer it. Straps accepts the first valid answer from either device. Ordinary chat cannot approve a tool call.
+The app checks for messages while you keep it in the foreground and, by default, about every 15 minutes in the background. Once you enable notifications, it alerts you to new messages, questions and permission requests while the app is closed or in the background. A subagent conversation alerts only for questions and permission requests. See [Background refresh](https://github.com/ducharmemp/straps-messaging-android#background-refresh). Each loaded session buffer gets a separate conversation. For subagents, sync sends the parent conversation's ID and title and the subagent's last known run status. Reopening a transcript starts a new conversation. Use the controls on a request to answer it. Straps accepts the first valid answer from either device. Ordinary chat cannot approve a tool call.
 
 For messages outside a session, use `:MessengerDraft` and `:MessengerReceive`. With `watch = true`, Neovim notifies you when a message arrives in `:MessengerInbox`.
 
@@ -15,7 +15,7 @@ This README uses these terms:
 - Route: one of a pair's two mailboxes on the relay, one for each direction.
 - Helper: `straps-message-client`, the command-line program that the extension runs. The helper and the app encrypt every message, and the relay holds no key to decrypt it.
 
-The helper and app send encrypted messages through your relay. The relay sees sizes, timing, route and message IDs. Its HTTPS proxy receives both devices' IP addresses. With `watch` on or phone sessions running, requests about every 8 seconds reveal when Neovim runs. On a shared relay, a client with receive tokens for 8 routes can detect those requests.
+The helper and app send encrypted messages through your relay. The relay sees sizes, timing, route and message IDs, and each envelope's pair ID, direction and protocol version. Version 1 marks a message without a title, from either device. Versions 2 and 3 mark an editor message with a title, version 4 a phone message to a session, and version 5 a session list. The relay cannot see whether a message is a reply. Its HTTPS proxy receives both devices' IP addresses. With `watch` on or phone sessions running, requests about every 8 seconds reveal when Neovim runs. On a shared relay, a client with receive tokens for 8 routes can detect those requests.
 
 Once paired, `session_sync` sends submitted chat, assistant replies, questions and full permission reviews to the phone. Reviews can include secrets in tool inputs and standard input. The helper sends up to 64 session titles and thread IDs when the list changes and every 30 minutes. Phone messages can start or steer a session. Straps sends your chat and answers to agent questions to the session's provider. See `:help straps-messenger-data`.
 

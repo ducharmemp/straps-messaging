@@ -145,6 +145,15 @@ Relays before the waiting-read release ignore query strings on mailbox reads. Th
 
 A backup records the approver and dynamic routes as they existed at backup time. Restoring an older backup can reinstate a revoked approver and lose pairs approved since the backup. Keep the relay inaccessible to remote clients during recovery. Check the restored registry and revoke any approver whose current authority you cannot confirm before reopening access.
 
+## Compromised pairs
+
+When anyone other than the pair's two devices may hold one of the pair's keys, provision a fresh pair with new routes and keys; [Trust and key use](../PROTOCOL.md#trust-and-key-use) states what the clients must do. Then contain the old pair:
+
+- **Pair in the static config:** rotate the old relay credentials and keep the old routes in the registry.
+- **Phone-approved pair:** the relay has no command that rotates or retires its credentials. Deny both old mailbox paths at the proxy and restrict direct access to the listener, or stop the relay until you can migrate. Revoking the approver alone leaves mailbox access intact.
+
+If the 64-route registry is full, stop provisioning until you can migrate or retire routes. This README gives no migration procedure.
+
 ## HTTPS proxy
 
 Put HTTPS in front of the relay's loopback HTTP listener for remote clients. On NixOS, this nginx configuration meets the proxy settings below; it is the configuration that the repository's NixOS tests use, with an ACME (Let's Encrypt) certificate in place of the test certificate. Replace the host name and email address:

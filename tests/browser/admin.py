@@ -20,7 +20,7 @@ CREDENTIAL = Path("/root/test-approver.json")
 DIRECTIONS = ["editor-to-app", "app-to-editor"]
 CROCKFORD = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
 HIDDEN = "hidden until the check value matches"
-LOADED = "Routes loaded from the approval link. Paste the check value the Straps app copied, or type it from the app."
+LOADED = "Routes loaded from the approval link. Paste the check value the Straps Messages app copied, or type it from the app."
 
 
 def token(n):
@@ -122,7 +122,7 @@ def rejected_links(page):
                      f"#routes=%{ord(good[0]):02X}{good[1:]}"):
         page.goto("about:blank")
         page.goto(ORIGIN + "/admin/" + fragment)
-        expect(page.locator("#status")).to_have_text("The approval link is malformed. Select Approve on relay in the Straps app again.")
+        expect(page.locator("#status")).to_have_text("The approval link is malformed. Select Approve on relay in the Straps Messages app again.")
         expect(page.locator("#confirmation")).to_be_hidden()
         expect(page.locator("#paste")).to_be_visible()
         assert page.locator("#routes").input_value() == ""
@@ -148,13 +148,13 @@ def approval_link(page, status):
     assert records[0]["pair"] not in page.locator("main").text_content()
     expect(page.locator("#approve")).to_be_disabled()
     text = page.locator("#confirmation").text_content()
-    assert "Straps app" in text and "provision" in text and "never from a message" in text
+    assert "Straps Messages app" in text and "provision" in text and "never from a message" in text
     confirm(page, records, check_value(records))
     altered = [dict(records[0]), records[1]]
     altered[0]["send_sha256"] = hashlib.sha256(b"altered").hexdigest()
     for wrong in ("0000-0000-0000", check_value(altered)):
         page.locator("#check").fill(wrong)
-        expect(page.locator("#status")).to_have_text("This check value does not match these routes. Retype the value the Straps app shows. If it still differs, select Cancel review and do not approve.")
+        expect(page.locator("#status")).to_have_text("This check value does not match these routes. Retype the value the Straps Messages app shows. If it still differs, select Cancel review and do not approve.")
         expect(page.locator("#approve")).to_be_disabled()
         assert [record["pair"] for record in shown(page)] == [HIDDEN, HIDDEN]
         assert records[0]["pair"] not in page.locator("main").text_content()

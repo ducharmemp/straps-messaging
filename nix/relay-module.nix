@@ -51,7 +51,7 @@ in
       type = lib.types.bool;
       default = cfg.adminOrigin != null;
       defaultText = lib.literalExpression "config.services.straps-relay.adminOrigin != null";
-      description = "Serve the short-lived pairing slots under /v1/pairing/ that `straps-message-client pair` and the Straps app use to exchange a new pair. The slots need no authentication: any client that reaches the relay can create up to 16 of them. Defaults to true whenever adminOrigin is set.";
+      description = "Serve the short-lived pairing slots under /v1/pairing/ that `straps-message-client pair` and the Straps Messages app use to exchange a new pair. The slots need no authentication: any client that reaches the relay can create up to 16 of them. Defaults to true whenever adminOrigin is set.";
     };
     configFile = lib.mkOption {
       type = lib.types.str;

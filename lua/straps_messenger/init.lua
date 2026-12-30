@@ -593,7 +593,7 @@ local function start_watch(settings)
     drop_leave_autocmd()
     watch.sync = false
     notify('Phone sessions need a straps-message-client with the sync command, built from the same'
-      .. ' straps-message-protocol revision as this extension; ' .. settings.helper .. ' is older.')
+      .. ' straps-messaging revision as this extension; ' .. settings.helper .. ' is older.')
     if settings.watch then return next() end
     stop_watch()
   end

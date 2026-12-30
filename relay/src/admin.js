@@ -51,11 +51,11 @@ function prefill() {
     el("routes").value = "";
     showReview(input);
     el("paste").hidden = true;
-    el("status").textContent = "Routes loaded from the approval link. Paste the check value the Straps app copied, or type it from the app.";
+    el("status").textContent = "Routes loaded from the approval link. Paste the check value the Straps Messages app copied, or type it from the app.";
     el("check").focus();
   } catch {
     el("routes").value = "";
-    el("status").textContent = "The approval link is malformed. Select Approve on relay in the Straps app again.";
+    el("status").textContent = "The approval link is malformed. Select Approve on relay in the Straps Messages app again.";
   }
 }
 
@@ -158,8 +158,8 @@ async function verifyCheck() {
   if (reviewed !== current) return;
   const typed = el("check").value.toUpperCase().replace(/[-\s]/g, "").replace(/O/g, "0").replace(/[IL]/g, "1");
   checked = typed === value;
-  if (checked) el("status").textContent = "The check value matches. Approve only if the pair ID equals the one the Straps app and the machine show.";
-  else if (typed.length >= value.length) el("status").textContent = "This check value does not match these routes. Retype the value the Straps app shows. If it still differs, select Cancel review and do not approve.";
+  if (checked) el("status").textContent = "The check value matches. Approve only if the pair ID equals the one the Straps Messages app and the machine show.";
+  else if (typed.length >= value.length) el("status").textContent = "This check value does not match these routes. Retype the value the Straps Messages app shows. If it still differs, select Cancel review and do not approve.";
   for (const cell of el("records").querySelectorAll("dd.pair")) {
     if (checked) chunked(cell, cell.dataset.value);
     else cell.textContent = "hidden until the check value matches";
@@ -179,7 +179,7 @@ const approvalFailures = {
   429: "Approval did not complete and the review was cleared. Too many approvals are in progress; wait two minutes, then open the routes again.",
   503: "Approval did not complete and the review was cleared. The relay storage is unavailable; wait, then open the routes again."
 };
-ceremony("approve", status => approvalFailures[status] ?? "Approval did not complete and the review was cleared. Check that this phone has an enrolled approver passkey, then open the routes again: select Approve on relay in the Straps app, or paste the route records.", async () => {
+ceremony("approve", status => approvalFailures[status] ?? "Approval did not complete and the review was cleared. Check that this phone has an enrolled approver passkey, then open the routes again: select Approve on relay in the Straps Messages app, or paste the route records.", async () => {
   const routes = reviewed;
   if (!routes || !checked) throw Error();
   try {

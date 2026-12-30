@@ -1,5 +1,5 @@
 {
-  description = "NixOS deployment for Straps Relay";
+  description = "Straps Relay with its NixOS module, and the straps-message-client helper";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/332be32d7d0c4a8958a51915e145e99171b16107";
 

@@ -34,7 +34,7 @@ The extension connects Neovim to the Android app through three parts:
   relay                   A server you run. It queues encrypted messages
                           while the phone or the machine is offline.
   Android app             Reads messages and sends replies. See
-                          https://github.com/ducharmemp/straps-messaging-android
+                  https://github.com/ducharmemp/straps-messaging-android
 
 The Neovim side runs the helper for every network operation. It never
 contacts the relay itself.
@@ -43,13 +43,14 @@ A conversation is the set of messages that share a `thread_id`. Each Straps
 session buffer gets its own `thread_id`, so the phone shows one conversation
 per session. With sync on, each loaded session buffer gets a random ID,
 including each subagent. Reopening a transcript starts a new conversation.
+Without sync, the ID is the first 32 hexadecimal characters of the SHA-256
+of "straps-messenger thread", a zero byte and the transcript's real path,
+so reopening the transcript later continues the same conversation. The ID
+is random when that path does not resolve or another session buffer holds
+the path ID. A buffer keeps its ID across transcript rollover.
 For each subagent, sync sends the parent conversation's ID and title and
 reports whether the subagent is working or idle. If Straps lacks a run
 state, sync reports unknown. The last report can outlive the session.
-Without sync, a session whose transcript is on disk gets an ID from the
-transcript's real path, so reopening the transcript later continues the same
-conversation. A buffer gets a random ID if it has no transcript on disk or
-another buffer holds its path ID. It keeps its first ID while it exists.
 
 ==============================================================================
 2. REQUIREMENTS                                *straps-messenger-requirements*
@@ -136,7 +137,7 @@ https://github.com/ducharmemp/straps-messaging#get-started. Then:
 :MessengerReply {id}
         Open a draft that replies to message {id}. {id} is the 32
         lowercase hexadecimal characters in the `id` line of a received
-        message.
+        message. The helper rejects any other value at send time.
 
                                                         *:MessengerSend*
 :[range]MessengerSend
@@ -210,11 +211,14 @@ session_sync    (boolean, default false; straps-suite sets true)
         resumes. Exiting Neovim can lose fragments still in its memory queue.
         Sync does not extend the relay's retention period.
 
-        The app refreshes while in the foreground. Use the controls on a
-        request to answer it from the phone. Check the scope of a permission
-        before selecting it. Straps takes the first valid answer from the
-        phone or Neovim. A late answer cannot start or steer a session.
-        Ordinary chat cannot grant a permission. See |straps-messenger-data|.
+        The app checks for messages while in the foreground and, by
+        default, about every 15 minutes in the background. The Android
+        app's README covers refresh settings and alerts. Use the controls
+        on a request to answer it from the phone. Check the scope of a
+        permission before selecting it. Straps takes the first valid answer
+        from the phone or Neovim. A late answer cannot start or steer a
+        session. Ordinary chat cannot grant a permission. See
+        |straps-messenger-data|.
 
                                                    *straps-messenger-watch*
 watch           (boolean, default false)
@@ -267,17 +271,17 @@ inbound_sessions (boolean, default false; `session_sync` turns it on)
         phone message goes to the Neovim that holds its session. One Neovim
         lists at most 64 sessions, the most recently focused ones. With sync
         on, the helper can route request answers to sessions outside the list.
-        The phone sorts sessions by title, ignoring case, then by exact
-        title, then by thread ID. The helper registers at most 16 Neovims per
-        state directory and refuses `sync` from a 17th, which then shows
-        "Watch retrying after errors". Its watch keeps waiting and receiving,
-        but the phone does not list its sessions until a registered Neovim
-        leaves or exits. The relay holds at most 8 waits per route, so a ninth
-        Neovim's waits fail with 503. After a failed wait, receive or inbox
-        read, the watch runs `sync` before it retries, so the phone's list of
-        that Neovim's sessions stays current. Phone messages reach its
-        sessions when another Neovim that shares the state directory receives
-        them, or when one of its own waits succeeds.
+        The helper sorts the list it publishes by title, ignoring case,
+        then by exact title, then by thread ID. The helper registers at
+        most 16 Neovims per state directory and refuses `sync` from a 17th,
+        which then shows "Watch retrying after errors". Its watch keeps
+        waiting and receiving, but the phone does not list its sessions
+        until a registered Neovim leaves or exits. The relay holds at most
+        8 waits per route, so a ninth Neovim's waits fail with 503. After a
+        failed wait, receive or inbox read, the watch runs `sync` before it
+        retries, so the phone's list of that Neovim's sessions stays current.
+        Phone messages reach its sessions when another Neovim that shares the
+        state directory receives them, or when one of its own waits succeeds.
 
         Neovim notifies when a phone message is not delivered, with the
         reason. The message stays in |:MessengerInbox|. See "Phone message
