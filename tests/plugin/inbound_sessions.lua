@@ -36,13 +36,21 @@ local real_system = vim.system
 vim.system = function(argv, opts, cb)
   if not vim.startswith(argv[1], helper) then return real_system(argv, opts, cb) end
   local p = { argv = argv, opts = opts or {}, exit = cb, command = argv[4], started = vim.uv.hrtime() }
-  function p.kill() p.killed, p.done = true, true end
-  function p.wait() p.done = true; return { code = 0, signal = 0 } end
+  function p.kill()
+    if p.done then return end
+    p.killed, p.done = true, true
+    if p.exit then p.exit({ code = 0, signal = 9 }) end
+  end
+  function p.wait(_, timeout)
+    p.waited = { calls = #calls, timeout = timeout }
+    p.done = true
+    return { code = 0, signal = 0 }
+  end
   calls[#calls + 1] = p
   return p
 end
 messenger._timing.retry_ms, messenger._timing.backoff_ms, messenger._timing.fast_ms = 10, 40, -1
-messenger._timing.unpaired_ms, messenger._timing.poll_ms = 30, 30
+messenger._timing.unpaired_ms, messenger._timing.poll_ms, messenger._timing.refresh_ms = 30, 30, 0
 local function wait_for(fn, what)
   assert(vim.wait(3000, fn, 2), 'timed out waiting for ' .. what)
 end
@@ -69,7 +77,8 @@ local function follows(p, q)
 end
 local function sync_output(fields)
   return vim.json.encode(vim.tbl_extend('force', {
-    status = 'ok', slot = 'unchanged', cut = {}, deliver = {}, undeliverable = {}, stale_seq = 0, pruned_new = 0, more = false,
+    status = 'ok', slots = 'unchanged', pending = 0, cut = {}, deliver = {}, undeliverable = {}, stale_seq = 0, pruned_new = 0,
+    dropped = 0, reservations_left = 1048576, section_errors = {}, more = false,
   }, fields or {}))
 end
 local function count_of(command)
@@ -106,13 +115,23 @@ local function cycle(output)
   return p
 end
 local function to_sync()
-  local wait = next_call('wait')
+  settle()
+  local wait
+  wait_for(function()
+    local p = open('sync')
+    if p then
+      finish(p, sync_output())
+      return false
+    end
+    wait = open('wait')
+    return wait ~= nil
+  end, 'a wait with no sync in flight')
   finish(wait, vim.json.encode({ status = 'empty' }))
   return next_call('sync')
 end
 local function listed(p, buf)
   for _, item in ipairs(input(p).sessions) do
-    if item.thread_id == vim.b[buf].straps_messenger_thread_id then return item end
+    if item.thread == vim.b[buf].straps_messenger_thread_id then return item end
   end
 end
 local function session(title)
@@ -120,8 +139,23 @@ local function session(title)
   if title then assert(state.set_session_title(vim.api.nvim_buf_get_name(buf), title)) end
   return buf
 end
-local function record(n, thread, text, reply_to)
-  return { id = ('%032x'):format(n), text = text or ('phone ' .. n), thread_id = thread, reply_to = reply_to }
+local function record(n, thread, text, reply)
+  return { type = thread and 'session.send' or 'note.reply', id = ('%032x'):format(n), thread = thread, at = 1767139200000 + n,
+    body = { text = text or ('phone ' .. n), reply = reply or (not thread and ('%032x'):format(n + 4096) or nil) } }
+end
+local function phone_answer(n, thread, body)
+  return { type = 'session.answer', id = ('%032x'):format(n), thread = thread, at = 1767139200000 + n, body = body }
+end
+local function user(pattern, data) vim.api.nvim_exec_autocmds('User', { pattern = pattern, data = data }) end
+local function nest(levels)
+  local body = {}
+  local inner = body
+  for _ = 2, levels do
+    inner.a = {}
+    inner = inner.a
+  end
+  inner.n = 1
+  return body
 end
 local function inbound_autocmds(event)
   return #vim.api.nvim_get_autocmds({ group = 'straps_messenger.inbound', event = event })
@@ -162,15 +196,25 @@ local body = input(first)
 check(body.instance == vim.g.straps_messenger_instance and body.pid == vim.fn.getpid() and vim.islist(body.waiting) and #body.waiting == 0,
   'sync input carries the instance, the pid and an empty waiting list')
 check(listed(first, a) and listed(first, a).title == 'Alpha task', 'a top-level session is listed with its title')
+local run_state = vim.b[a].straps_status
+check(listed(first, a).status == (run_state == 'running' and 'working' or run_state == 'idle' and 'idle' or 'unknown')
+  and listed(first, a).as_of % 1 == 0 and listed(first, a).as_of > 1767139200000, 'a listed session carries its status and the time of the listing')
+check(not first.opts.stdin:find('"open"', 1, true) and not first.opts.stdin:find('"parent"', 1, true) and body.mirror == nil,
+  'without session_sync, a listed session carries no open list and no parent, and the input asks for no session records')
+check(body.cwd == vim.fn.getcwd(-1, -1) and body.sections == nil, 'sync input carries the working directory and no sections')
 check(not listed(first, child), 'a spawned child session is not listed')
 check(listed(first, peer) and listed(first, peer).title == untitled_name, 'an untitled session is listed under its transcript basename')
 local real = vim.uv.fs_realpath(vim.api.nvim_buf_get_name(a))
 check(vim.b[a].straps_messenger_thread_id == vim.fn.sha256('straps-messenger thread\0' .. real):sub(1, 32),
   'a file-backed thread ID is the hash of its real transcript path')
+local real_getcwd = vim.fn.getcwd
+vim.fn.getcwd = function() return '/tmp/\255dir' end
 finish(first, sync_output())
 local wait = next_call('wait')
 finish(wait, vim.json.encode({ status = 'empty' }))
 local after_empty = next_call('sync')
+vim.fn.getcwd = real_getcwd
+check(input(after_empty).cwd == nil and input(after_empty).instance == body.instance, 'a working directory that is not valid UTF-8 is left out of the sync input')
 check(follows(wait, after_empty), 'an empty wait result is followed by sync')
 assert(state.set_session_title(vim.api.nvim_buf_get_name(a), 'Alpha renamed'))
 finish(after_empty, sync_output())
@@ -207,13 +251,15 @@ steering.deliver(a, 'start a run', function() end)
 check(loop.running(a), 'held provider keeps the run going')
 local steer = to_sync()
 local quote = ('b'):rep(32)
+local before_answers = noted('straps-messenger: ')
 finish(steer, sync_output({ deliver = {
-  record(3, alpha_thread, 'phone steer'), record(70, alpha_thread, 'STRAPS-ANSWER/1 {', quote),
-  record(71, alpha_thread, 'STRAPS-ANSWER/1 {"text":"late"}', quote), record(72, alpha_thread, 'quoted steer', quote),
+  record(3, alpha_thread, 'phone steer'), phone_answer(70, alpha_thread, { request = quote, index = 1 }),
+  phone_answer(71, alpha_thread, { request = quote, text = 'late' }), record(72, alpha_thread, 'quoted steer', quote),
 } }))
 settle()
 local queue = vim.b[a].straps_steering
-check(#queue == 2, 'without session_sync, malformed and late answers stay out of chat')
+check(#queue == 2, 'without session_sync, a delivered session.answer stays out of chat')
+check(noted('straps-messenger: ') == before_answers, 'without session_sync, a delivered session.answer is dropped without a notice')
 check(queue[1].text == 'phone steer' and queue[1].phone == true and queue[2].text == 'quoted steer' and queue[2].phone == true,
   'quoted and unquoted phone messages each steer the running session once')
 _G.inbound_hold = false
@@ -265,9 +311,14 @@ end, 'wait after repeated more')
 check(more_syncs == 16, 'a cycle runs at most 16 syncs while the helper reports more')
 local threadless = to_sync()
 local skipped = noted('Skipped invalid helper messages')
-finish(threadless, sync_output({ deliver = { record(14, nil, 'no thread') } }))
+finish(threadless, sync_output({ deliver = { vim.tbl_extend('force', record(14, nil, 'no thread'), { type = 'session.send' }) } }))
 settle()
-check(noted('Skipped invalid helper messages') == skipped + 1 and provenance.get(a).latest ~= 'no thread', 'a delivered record without thread_id is skipped')
+check(noted('Skipped invalid helper messages') == skipped + 1 and provenance.get(a).latest ~= 'no thread', 'a delivered record without a thread is skipped')
+local untyped = to_sync()
+finish(untyped, sync_output({ deliver = { vim.tbl_extend('force', record(18, alpha_thread, 'other type'), { type = 'org.note' }) } }))
+settle()
+check(noted('Skipped invalid helper messages') == skipped + 2 and provenance.get(a).latest ~= 'other type',
+  'a delivered record that is neither session.send nor session.answer is skipped')
 local malformed = to_sync()
 finish(malformed, vim.json.encode({ status = 'broken', deliver = { record(13, alpha_thread, 'salvaged delivery') } }))
 wait_for(function() return provenance.get(a).latest == 'salvaged delivery' end, 'salvaged delivery')
@@ -290,31 +341,258 @@ settle()
 check(noted('not delivered (session not open)') == before_unlisted + 1, 'unlisted records say that the session is not open')
 finish(to_sync(), sync_output({ undeliverable = { { record = record(16, nil), reason = 'clock' } } }))
 settle()
-check(noted('Phone message for an unknown session not delivered') == 1, 'an undeliverable record without thread_id names an unknown session')
+check(noted('Phone message for an unknown session not delivered') == 1, 'an undeliverable record without a thread names an unknown session')
+finish(to_sync(), sync_output({ undeliverable = { { record = phone_answer(17, alpha_thread, { request = quote, index = 1 }), reason = 'clock' } } }))
+settle()
+check(noted('Phone answer for Alpha renamed dropped (message more than 24 hours old, or phone clock off).') == 1,
+  'an undeliverable session.answer is reported as a dropped answer')
 
 local slot = to_sync()
-finish(slot, sync_output({ slot = 'unsupported' }))
+finish(slot, sync_output({ slots = 'unsupported' }))
 settle()
-check(messenger.status() == 'relay_unsupported', 'slot unsupported sets relay_unsupported')
-finish(to_sync(), sync_output({ slot = 'unsupported' }))
+check(messenger.status() == 'relay_unsupported', 'slots unsupported sets relay_unsupported')
+finish(to_sync(), sync_output({ slots = 'unsupported' }))
 settle()
-check(noted('does not support session lists') == 1, 'relay_unsupported notifies once')
-finish(to_sync(), sync_output({ slot = 'failed', slot_error = 'relay returned 500' }))
-finish(to_sync(), sync_output({ slot = 'retrying' }))
-finish(to_sync(), sync_output({ slot = 'failed', slot_error = 'relay returned 500' }))
+check(noted('The relay does not support slots, so the phone lists no sessions. Upgrade the relay.') == 1, 'relay_unsupported notifies once')
+finish(to_sync(), sync_output({ slots = 'failed', slots_error = 'relay returned 500' }))
+finish(to_sync(), sync_output({ slots = 'retrying' }))
+finish(to_sync(), sync_output({ slots = 'failed', slots_error = 'relay returned 500' }))
 settle()
-check(messenger.status() == 'retrying' and noted('relay returned 500') == 1, 'slot failures set retrying and notify once per distinct error')
-finish(to_sync(), sync_output({ slot = 'sent' }))
+check(messenger.status() == 'retrying' and noted('Session state not published; retrying: relay returned 500') == 1,
+  'slot failures set retrying and notify once per distinct error')
+finish(to_sync(), sync_output({ slots = 'sent' }))
 settle()
-check(messenger.status() == 'running', 'a sent slot clears retrying')
+check(messenger.status() == 'running', 'sent slots clear retrying')
 finish(to_sync(), sync_output({ cut = { alpha_thread } }))
 finish(to_sync(), sync_output({ cut = { alpha_thread } }))
 settle()
 check(noted('other Neovims hold the first 64: Alpha renamed') == 1, 'cut notifies once per change')
 finish(to_sync(), sync_output({ stale_seq = 2, pruned_new = 3 }))
 settle()
-check(noted('straps-messenger: 2 phone messages dropped as repeats') == 1 and noted('3 unread phone messages pruned') == 1,
+check(noted('straps-messenger: 2 phone envelopes dropped as repeats') == 1 and noted('3 unread phone messages pruned') == 1,
   'stale_seq and pruned_new notify')
+finish(to_sync(), sync_output({ dropped = 2 }))
+finish(to_sync(), sync_output({ dropped = 1 }))
+settle()
+check(noted('2 phone envelopes dropped, because the helper could not decrypt or parse them.') == 1
+  and noted('1 phone envelope dropped, because the helper could not decrypt or parse it.') == 1, 'each report of dropped envelopes warns')
+local section_errors = { { name = 'org', error = 'no free slot' } }
+finish(to_sync(), sync_output({ section_errors = section_errors }))
+finish(to_sync(), sync_output({ section_errors = section_errors }))
+settle()
+check(noted('straps-messenger: Section org not published: no free slot') == 1, 'a section error that repeats at the next sync warns once')
+finish(to_sync(), sync_output())
+finish(to_sync(), sync_output({ section_errors = section_errors }))
+settle()
+check(noted('straps-messenger: Section org not published: no free slot') == 2, 'a section error that returns warns again')
+do
+  local before = noted('straps-messenger: Section ')
+  local big, flat = { name = 'big', error = 'body exceeds 2048 bytes' }, { name = 'flat', error = 'body is not an object' }
+  finish(to_sync(), sync_output({ section_errors = { section_errors[1], big, flat } }))
+  settle()
+  check(noted('straps-messenger: Section big not published: body exceeds 2048 bytes') == 1
+    and noted('straps-messenger: Section flat not published: body is not an object') == 1 and noted('straps-messenger: Section ') == before + 2,
+    'each newly listed section name shows one warning with its reason, and a name that was already reported shows none')
+  finish(to_sync(), sync_output({ section_errors = { { name = 'big', error = 'no free slot' }, flat } }))
+  settle()
+  check(noted('straps-messenger: Section big not published: no free slot') == 1 and noted('straps-messenger: Section ') == before + 3,
+    'a section whose reason changes warns again, and a section whose reason stays shows no warning')
+  finish(to_sync(), sync_output())
+  settle()
+  local org_text, late = 'straps-messenger: Section org not published: no free slot', { name = 'late', error = 'body is not an object' }
+  local org_before = noted(org_text)
+  finish(to_sync(), sync_output({ section_errors = section_errors, sections_checked = true }))
+  finish(to_sync(), sync_output({ slots = 'retrying', sections_checked = false }))
+  finish(to_sync(), sync_output({ section_errors = section_errors, sections_checked = true }))
+  settle()
+  check(noted(org_text) == org_before + 1,
+    'a section error stays remembered through a sync that did not check the sections, and the next full sync does not warn again')
+  finish(to_sync(), sync_output({ slots = 'retrying', sections_checked = false, section_errors = { late } }))
+  finish(to_sync(), sync_output({ section_errors = { section_errors[1], late }, sections_checked = true }))
+  settle()
+  check(noted('straps-messenger: Section late not published: body is not an object') == 1 and noted(org_text) == org_before + 1,
+    'an error that a sync without a section check lists warns once and joins the remembered errors')
+  finish(to_sync(), sync_output())
+end
+finish(to_sync(), sync_output({ reservations_left = 104858 }))
+settle()
+check(noted('of 1,048,576 left for this pair') == 0, '10 percent of the reservations is not reported as low')
+finish(to_sync(), sync_output({ reservations_left = 104857 }))
+finish(to_sync(), sync_output({ reservations_left = 104856 }))
+settle()
+check(noted('104857 send reservations of 1,048,576 left for this pair') == 1 and noted('of 1,048,576 left for this pair') == 1,
+  'under 10 percent of the reservations warns once')
+finish(to_sync(), sync_output())
+finish(to_sync(), sync_output({ reservations_left = 1 }))
+settle()
+check(noted('1 send reservation of 1,048,576 left for this pair') == 1, 'low reservations warn again after the count recovered')
+finish(to_sync(), sync_output({ pending = 3 }))
+settle()
+vim.cmd('MessengerWatch')
+check(notes[#notes] == 'straps-messenger: Watch running. Phone sessions: running. 3 envelopes pending for the relay',
+  'MessengerWatch reports the pending count of the last sync')
+finish(to_sync(), sync_output())
+settle()
+vim.cmd('MessengerWatch')
+check(notes[#notes] == 'straps-messenger: Watch running. Phone sessions: running', 'MessengerWatch reports no pending count once it is zero')
+
+local holding = to_sync()
+local held_syncs = count_of('sync')
+holding.finished = vim.uv.hrtime()
+finish(holding, sync_output({ held_ms = 100 }))
+local held_wait = next_call('wait')
+local follow_up = next_call('sync')
+check(held_wait.killed and count_of('sync') == held_syncs + 1 and (follow_up.started - holding.finished) / 1e6 >= 50,
+  'when a sync reports held_ms, Neovim ends the next wait once that time has passed and runs one more sync')
+finish(follow_up, sync_output())
+local unheld_wait = next_call('wait')
+vim.wait(100, function() return false end, 5)
+check(not unheld_wait.killed and count_of('sync') == held_syncs + 1, 'a sync without held_ms schedules no further sync')
+
+local section_syncs = count_of('sync')
+check(messenger.section('org', { n = 1 }) == true, 'section accepts an object body')
+local with_section = next_call('sync')
+check(unheld_wait.killed and vim.deep_equal(input(with_section).sections, { org = { n = 1 } }), 'a section call ends the wait, and the sync carries the body')
+finish(with_section, sync_output())
+local section_wait = next_call('wait')
+settle()
+check(count_of('sync') == section_syncs + 1 and not section_wait.killed, 'while a wait runs, one section call causes one sync')
+local kept = to_sync()
+check(input(kept).sections.org.n == 1, 'a section stays in later syncs')
+finish(kept, sync_output())
+check(messenger.section('org', {}) == true, 'section accepts an empty body')
+local emptied = next_call('sync')
+check(emptied.opts.stdin:find('"org":{}', 1, true) ~= nil, 'an empty section body is sent as an object')
+finish(emptied, sync_output())
+check(messenger.section('org', { t = ('x'):rep(2040) }) == true, 'section accepts a body of 2,048 encoded bytes')
+finish(next_call('sync'), sync_output())
+check(messenger.section('org', nil) == true, 'section with nil removes the section')
+local removed = next_call('sync')
+check(input(removed).sections == nil, 'a removed section leaves the sync input')
+finish(removed, sync_output())
+local refused_wait = next_call('wait')
+for _, name in ipairs({ 'sessions', 'machine' }) do
+  check(select(2, messenger.section(name, { n = 1 })) == 'the sessions and machine sections belong to straps-messenger', 'section refuses the name ' .. name)
+end
+for _, name in ipairs({ '', 'Upper', ('a'):rep(65), 7 }) do
+  check(select(2, messenger.section(name, { n = 1 })):find('name must hold 1 to 64 characters', 1, true) ~= nil,
+    'section refuses a malformed name: ' .. tostring(name))
+end
+check(select(2, messenger.section('org', { t = ('x'):rep(2041) })) == 'body exceeds 2,048 encoded bytes', 'section returns an error for a body of 2,049 encoded bytes')
+check(select(2, messenger.section('org', { 1, 2 })):find('body must be a table that encodes as a JSON object', 1, true) ~= nil, 'section refuses a list body')
+check(select(2, messenger.section('org', 'text')):find('body must be a table', 1, true) ~= nil, 'section refuses a body that is not a table')
+do
+  local function refusal(body) return select(2, messenger.section('org', body)) end
+  check(refusal({ [2] = 1 }) == 'body must be a table that encodes as a JSON object' and refusal({ 1, k = 2 }) == refusal({ [2] = 1 }),
+    'section refuses a top-level table with a key that is not a string')
+  check(refusal({ a = { [2] = 1 } }) == 'body holds a list with holes', 'section refuses a body that holds a list with holes')
+  check(refusal({ a = { b = { 1, k = 2 } } }) == 'body holds a table that mixes list and string keys',
+    'section refuses a body that holds a table with list and string keys')
+  check(refusal(nest(33)) == 'body nests deeper than 32 levels', 'section refuses a body nested 33 levels')
+end
+check(select(2, messenger.emit(nil, 'org.ping', { n = 1 })) == 'session_sync is not active', 'emit is refused without session_sync')
+settle()
+check(not refused_wait.killed and open('sync') == nil, 'a refused section call causes no sync')
+finish(refused_wait, vim.json.encode({ status = 'empty' }))
+local after_refusals = next_call('sync')
+check(input(after_refusals).sections == nil, 'a refused section call stores nothing')
+finish(after_refusals, sync_output())
+do
+  next_call('wait')
+  local accepted = 0
+  for n = 1, 14 do
+    if messenger.section(('ext%02d'):format(n), { n = n }) == true then accepted = accepted + 1 end
+  end
+  local fourteen = next_call('sync')
+  check(accepted == 14 and vim.tbl_count(input(fourteen).sections) == 14, 'section accepts 14 names')
+  finish(fourteen, sync_output())
+  local full_wait = next_call('wait')
+  local fifteenth, fifteenth_error = messenger.section('ext15', { n = 15 })
+  check(fifteenth == nil and fifteenth_error == 'this Neovim holds 14 sections already; the helper has 16 slots and uses two for sessions and machine',
+    'section refuses a 15th name with an error')
+  settle()
+  check(not full_wait.killed and open('sync') == nil, 'a refused 15th name causes no sync')
+  check(messenger.section('ext14', { n = 140 }) == true, 'with 14 names stored, section accepts a new body for one of them')
+  local replaced = next_call('sync')
+  check(vim.tbl_count(input(replaced).sections) == 14 and input(replaced).sections.ext14.n == 140 and input(replaced).sections.ext15 == nil,
+    'the sync after a refused 15th name carries the 14 stored sections')
+  finish(replaced, sync_output())
+  next_call('wait')
+  messenger.section('ext01', nil)
+  check(messenger.section('ext15', { n = 15 }) == true, 'after one name is removed, section accepts another name')
+  finish(next_call('sync'), sync_output())
+  next_call('wait')
+  for n = 2, 15 do messenger.section(('ext%02d'):format(n), nil) end
+  local cleared = next_call('sync')
+  check(input(cleared).sections == nil, 'removing every name leaves the sync input without sections')
+  finish(cleared, sync_output())
+end
+
+do
+  next_call('wait')
+  local floats = {}
+  for n = 1, 340 do floats[n] = 1e-05 end
+  check(messenger.section('org.floats', { v = floats }) == true and messenger.section('org.deep', nest(32)) == true
+    and messenger.section('org.list', { a = { 1, { b = {} } } }) == true,
+    'section accepts 340 numbers that take 2,046 bytes in the Lua encoding, a body nested 32 levels and a body that holds a list without holes')
+  local built = next_call('sync')
+  local fake_state = dir .. '/fake'
+  vim.fn.mkdir(fake_state, 'p')
+  vim.fn.writefile({ 'normal' }, fake_state .. '/mode')
+  local faked = real_system({ root .. '/tests/plugin/fake-helper', '--state', fake_state, 'sync' }, { stdin = built.opts.stdin, text = true }):wait()
+  check(faked.code == 0 and #input(built).sessions > 0 and input(built).cwd ~= nil and vim.tbl_count(input(built).sections) == 3
+    and vim.deep_equal(input(built).sections['org.deep'], nest(32)),
+    'the fake helper process accepts a sync input that the extension builds with sessions, a working directory and three sections')
+  local left_out = { { name = 'org.floats', error = 'body exceeds 2048 bytes' } }
+  local output = sync_output({ section_errors = left_out })
+  local real_helper = vim.env.MESSENGER_REAL_HELPER
+  if real_helper and real_helper ~= '' then
+    local real_state = dir .. '/real/state'
+    vim.fn.mkdir(dir .. '/real', 'p')
+    local provisioned = real_system({ real_helper, '--state', real_state, 'provision', 'https://localhost:1', '127.0.0.1:9' }, { text = true }):wait()
+    local paired = real_system({ real_helper, '--state', real_state, 'init' },
+      { stdin = vim.json.encode(vim.json.decode(provisioned.stdout).editor), text = true }):wait()
+    assert(paired.code == 0, 'the real helper did not take the pairing: ' .. paired.stderr)
+    local real = real_system({ real_helper, '--state', real_state, 'sync' }, { stdin = built.opts.stdin, text = true }):wait()
+    local result = real.code == 0 and vim.json.decode(real.stdout) or {}
+    check(real.code == 0 and result.status == 'ok' and vim.deep_equal(result.section_errors, left_out),
+      'the real helper exits 0 for a sync input from the extension with a section that passes 2,048 bytes in the helper encoding, and names that section')
+    local saved = vim.json.decode(table.concat(vim.fn.readfile(real_state .. '/state.json'), '\n')).instances[1]
+    check(#saved.sessions == #input(built).sessions and saved.sections['org.floats'] == nil and saved.sections['org.deep'] ~= nil
+      and saved.sections['org.list'] ~= nil, 'the real helper registers the sessions and the other sections of that input')
+    output = real.stdout
+  end
+  finish(built, output)
+  settle()
+  check(noted('straps-messenger: Section org.floats not published: body exceeds 2048 bytes') == 1,
+    'a section that the helper leaves out shows one warning that names the section and the reason')
+  finish(to_sync(), output)
+  settle()
+  check(noted('Section org.floats not published') == 1, 'a section that the helper leaves out at every sync shows its warning once')
+  next_call('wait')
+  for _, name in ipairs({ 'org.floats', 'org.deep', 'org.list' }) do messenger.section(name, nil) end
+  finish(next_call('sync'), sync_output())
+end
+
+local function synced_status(event)
+  next_call('wait')
+  event()
+  local p = next_call('sync')
+  local status = listed(p, a).status
+  finish(p, sync_output())
+  return status
+end
+local function run_state(value)
+  vim.b[a].straps_status = value
+  user('StrapsStatusChanged', { bufnr = a, status = value })
+end
+check(synced_status(function() run_state('running') end) == 'working', 'a status change ends the wait, and a running session reports working')
+check(synced_status(function() user('StrapsBlocked', { bufnr = a, kind = 'question' }) end) == 'blocked', 'StrapsBlocked reports blocked')
+check(synced_status(function() run_state('idle') end) == 'blocked', 'a blocked session stays blocked through a run state change')
+check(synced_status(function() user('StrapsUnblocked', { bufnr = a }) end) == 'idle', 'StrapsUnblocked returns to the run state')
+check(synced_status(function() run_state(nil) end) == 'unknown', 'a session without a run state reports unknown')
+run_state('idle')
+finish(next_call('sync'), sync_output())
 
 local failing = to_sync()
 finish(failing, 'fake failure', 7)
@@ -389,7 +667,7 @@ finish(before_wipe, sync_output())
 vim.api.nvim_buf_delete(wiped, { force = true })
 local after_wipe = to_sync()
 local still = false
-for _, item in ipairs(input(after_wipe).sessions) do if item.thread_id == wiped_thread then still = true end end
+for _, item in ipairs(input(after_wipe).sessions) do if item.thread == wiped_thread then still = true end end
 check(not still, 'a wiped session leaves the next sync')
 finish(after_wipe, sync_output())
 local dup_a, dup_b = state.new_session(), state.new_session()
@@ -400,7 +678,7 @@ local dup_thread = vim.b[dup_b].straps_messenger_thread_id
 local dup_sync = to_sync()
 local copies = 0
 for _, item in ipairs(input(dup_sync).sessions) do
-  if item.thread_id == dup_thread then copies = copies + 1 end
+  if item.thread == dup_thread then copies = copies + 1 end
 end
 check(copies == 1 and listed(dup_sync, dup_b).title == vim.fs.basename(vim.api.nvim_buf_get_name(dup_b)),
   'a duplicate thread ID is listed once, for the first session in focus order')
@@ -439,7 +717,7 @@ local leave = next_call('sync')
 check(vim.islist(input(leave).waiting) and #input(leave).waiting == 0, 'leave sends an empty waiting list')
 check(#calls == before_leave + 1 and input(leave).leave == true and #input(leave).sessions == 0 and leave.argv[3] == helper_state,
   'turning the option off runs a leave with the previous settings after the in-flight sync')
-finish(leave, vim.json.encode({ status = 'ok', slot = 'unchanged', cut = {} }))
+finish(leave, vim.json.encode({ status = 'ok', slots = 'unchanged', cut = {} }))
 check(inbound_autocmds() == 0, 'setup with the option off leaves no inbound autocmd')
 check(messenger.status() == 'off', 'status off')
 
@@ -462,7 +740,7 @@ check(#calls == overlap, 'leave waits for every in-flight sync across setups')
 finish(second_sync, sync_output())
 local overlap_leave = next_call('sync')
 check(input(overlap_leave).leave == true, 'leave runs after the last in-flight sync')
-finish(overlap_leave, vim.json.encode({ status = 'ok', slot = 'unchanged', cut = {} }))
+finish(overlap_leave, vim.json.encode({ status = 'ok', slots = 'unchanged', cut = {} }))
 close_all()
 
 setup()
@@ -489,22 +767,22 @@ finish(next_call('sync'), sync_output())
 setup({ helper = helper .. '-new' })
 local helper_moved = next_call('sync')
 check(input(helper_moved).leave == true and helper_moved.argv[1] == helper, 'changing the helper runs a leave with the previous helper')
-finish(helper_moved, vim.json.encode({ status = 'ok', slot = 'unchanged', cut = {} }))
+finish(helper_moved, vim.json.encode({ status = 'ok', slots = 'unchanged', cut = {} }))
 check(next_call('inbox').argv[1] == helper .. '-new', 'the new setup watches with the new helper')
 setup({ inbound_sessions = false })
-finish(next_call('sync'), vim.json.encode({ status = 'ok', slot = 'unchanged', cut = {} }))
+finish(next_call('sync'), vim.json.encode({ status = 'ok', slots = 'unchanged', cut = {} }))
 close_all()
 
 package.loaded.straps_messenger = nil
 local reloaded = require('straps_messenger')
-reloaded._timing.retry_ms, reloaded._timing.fast_ms = 10, -1
+reloaded._timing.retry_ms, reloaded._timing.fast_ms, reloaded._timing.refresh_ms = 10, -1, 0
 reloaded.setup({ helper = helper, state = helper_state, inbound_sessions = true })
 finish(next_call('inbox'), '[]')
 local reloaded_sync = next_call('sync')
 check(reloaded ~= messenger and input(reloaded_sync).instance == instance, 'the instance ID survives a module reload')
 finish(reloaded_sync, sync_output())
 reloaded.setup({ helper = helper, state = helper_state, inbound_sessions = false })
-finish(next_call('sync'), vim.json.encode({ status = 'ok', slot = 'unchanged', cut = {} }))
+finish(next_call('sync'), vim.json.encode({ status = 'ok', slots = 'unchanged', cut = {} }))
 close_all()
 package.loaded.straps_messenger = messenger
 
@@ -517,11 +795,11 @@ finish(next_call('sync'), sync_output())
 setup({ state = other_state })
 local moved = next_call('sync')
 check(input(moved).leave == true and moved.argv[3] == helper_state, 'changing the state path runs a leave against the previous state')
-finish(moved, vim.json.encode({ status = 'ok', slot = 'unchanged', cut = {} }))
+finish(moved, vim.json.encode({ status = 'ok', slots = 'unchanged', cut = {} }))
 local moved_inbox = next_call('inbox')
 check(moved_inbox.argv[3] == other_state, 'the new setup watches the new state path')
 setup({ inbound_sessions = false })
-finish(next_call('sync'), vim.json.encode({ status = 'ok', slot = 'unchanged', cut = {} }))
+finish(next_call('sync'), vim.json.encode({ status = 'ok', slots = 'unchanged', cut = {} }))
 close_all()
 
 setup()
@@ -545,10 +823,14 @@ vim.cmd('MessengerWatch')
 settle()
 check(count_of('inbox') == inboxes, 'a trigger while active starts no second watch')
 finish(next_call('inbox'), '[]')
-finish(next_call('sync'), sync_output())
+local exiting = next_call('sync')
 local leaving = #calls
 vim.api.nvim_exec_autocmds('VimLeavePre', { group = 'straps_messenger.inbound' })
 check(#calls == leaving + 1 and calls[#calls].command == 'sync' and input(calls[#calls]).leave == true, 'VimLeavePre runs a leave')
+check(exiting.waited ~= nil and exiting.waited.calls == leaving and exiting.waited.timeout == 1000,
+  'VimLeavePre waits at most one second for the sync in flight to end, before it starts the leave')
+check(calls[#calls].waited ~= nil and calls[#calls].waited.timeout == 3000, 'VimLeavePre waits at most three seconds for the leave')
+finish(exiting, sync_output())
 
 unpair()
 finish(next_call('wait'), 'fake failure', 7)
@@ -583,7 +865,7 @@ finish(plain_wait, vim.json.encode({ status = 'ready' }))
 finish(next_call('receive'), vim.json.encode({ record(20, nil, 'v1 one'), record(21, alpha_thread), record(22, nil, 'v1 two') }))
 local plain_wait2 = next_call('wait')
 check(open('sync') == nil and plain_wait2 ~= nil, 'with watch on, a too-old helper keeps the watch without sync')
-check(noted('2 new messages. Run') == 1, 'the notice counts only records without thread_id')
+check(noted('2 new messages. Run') == 1, 'the notice counts only note.reply records')
 
 setup({ watch = true })
 finish(next_call('inbox'), vim.json.encode({ record(30, nil) }))
@@ -601,7 +883,7 @@ for n = 80, 65, -1 do mixed[#mixed + 1] = record(n, n % 2 == 0 and alpha_thread 
 finish(next_call('receive'), vim.json.encode(mixed))
 finish(next_call('sync'), sync_output())
 settle()
-check(noted('8+ new messages. Run') == 1, 'a full mixed page counts records without thread_id and marks the page full')
+check(noted('8+ new messages. Run') == 1, 'a full mixed page counts note.reply records and marks the page full')
 finish(next_call('wait'), 'straps-message-client: unknown command', 1)
 local polled = next_call('receive')
 check(messenger.status() == 'watch_unsupported', 'unsupported watch reports watch_unsupported')
@@ -618,9 +900,36 @@ check(messenger.status() == 'retrying', 'poll mode reports retrying after repeat
 local polled_after = next_call('receive')
 check(follows(calls[#calls - 1], polled_after), 'poll mode keeps receiving while sync fails')
 finish(polled_after, '[]')
+messenger._timing.poll_ms = 1000
+local poll_armed = vim.uv.hrtime()
 finish(next_call('sync'), sync_output())
 settle()
 check(messenger.status() == 'watch_unsupported', 'poll mode keeps watch_unsupported after recovering from errors')
+vim.wait(500, function() return false end, 5)
+local poll_syncs, poll_receives = count_of('sync'), count_of('receive')
+messenger.section('org', { n = 2 })
+local poll_refresh = next_call('sync')
+check(input(poll_refresh).sections.org.n == 2 and count_of('receive') == poll_receives, 'in polling mode, a refresh runs sync without a receive')
+messenger.section('org', { n = 3 })
+settle()
+check(count_of('sync') == poll_syncs + 1, 'a refresh during a sync starts no second sync at once')
+finish(poll_refresh, sync_output())
+local poll_second = next_call('sync')
+check(input(poll_second).sections.org.n == 3 and follows(poll_refresh, poll_second), 'a refresh during a sync runs one more sync after it')
+finish(poll_second, sync_output({ held_ms = 20 }))
+local poll_held = next_call('sync')
+check(follows(poll_second, poll_held), 'in polling mode, held_ms runs one more sync')
+finish(poll_held, sync_output())
+messenger.section('org', nil)
+local poll_last = next_call('sync')
+finish(poll_last, sync_output())
+vim.wait(100, function() return false end, 5)
+check(count_of('sync') == poll_syncs + 4 and count_of('receive') == poll_receives, 'in polling mode, each refresh causes exactly one sync')
+local poll_due = next_call('receive')
+local poll_elapsed = (poll_due.started - poll_armed) / 1e6
+check(follows(poll_last, poll_due) and poll_elapsed >= 990 and poll_elapsed < 1400, 'refreshes leave the time of the next poll unchanged')
+messenger._timing.poll_ms = 30
+check(count_of('send') == 0, 'without session_sync, no record is sent')
 
 setup()
 finish(next_call('inbox'), '[]')
@@ -675,7 +984,7 @@ finish(linked, sync_output())
 local same, other = session('Shared title'), session('Shared title')
 local titles = to_sync()
 local left, right = listed(titles, same), listed(titles, other)
-check(left.title == 'Shared title' and right.title == left.title and left.thread_id ~= right.thread_id,
+check(left.title == 'Shared title' and right.title == left.title and left.thread ~= right.thread,
   'sessions with the same title have distinct threads')
 finish(titles, sync_output())
 local path = vim.api.nvim_buf_get_name(same)
@@ -684,6 +993,61 @@ for _, title in ipairs({ '', ('🔔'):rep(2048) .. 'x', 'bad\nline', 'bad\0nul',
   local fallback = to_sync()
   check(listed(fallback, same).title == vim.fs.basename(path), 'missing or unusable durable title uses the transcript basename')
   finish(fallback, sync_output())
+end
+do
+  next_call('wait')
+  user('StrapsBlocked', { bufnr = same, kind = 'question' })
+  finish(next_call('sync'), sync_output())
+  setup()
+  finish(next_call('inbox'), '[]')
+  local kept_blocked = next_call('sync')
+  check(listed(kept_blocked, same).status == 'blocked', 'a second setup keeps a blocked session blocked')
+  finish(kept_blocked, sync_output())
+  next_call('wait')
+  user('StrapsUnblocked', { bufnr = same })
+  local released = next_call('sync')
+  check(listed(released, same).status ~= 'blocked', 'StrapsUnblocked after a second setup ends the blocked status')
+  finish(released, sync_output())
+  next_call('wait')
+  user('StrapsBlocked', { bufnr = same, kind = 'question' })
+  finish(next_call('sync'), sync_output())
+  setup({ inbound_sessions = false })
+  finish(next_call('sync'), vim.json.encode({ status = 'ok', slots = 'unchanged', cut = {} }))
+  setup()
+  finish(next_call('inbox'), '[]')
+  local forgotten = next_call('sync')
+  check(listed(forgotten, same).status ~= 'blocked', 'turning inbound_sessions off drops the blocked set, because no unblock event is seen while it is off')
+  finish(forgotten, sync_output())
+  next_call('wait')
+  messenger._timing.refresh_ms = 1000
+  vim.wait(1000, function() return false end, 5)
+  local rate_start, spawned = vim.uv.hrtime(), {}
+  local function pump(target_ms)
+    vim.wait(math.max(0, math.ceil(target_ms - (vim.uv.hrtime() - rate_start) / 1e6)), function()
+      local p = open('sync')
+      if p then
+        spawned[#spawned + 1] = p
+        finish(p, sync_output())
+      end
+      return false
+    end, 2)
+  end
+  local at_once
+  for n = 0, 29 do
+    pump(n * 100)
+    user('StrapsStatusChanged', { bufnr = same, status = 'idle' })
+    if n == 0 then
+      pump(60)
+      at_once = #spawned
+    end
+  end
+  pump(3700)
+  local shortest = math.huge
+  for i = 2, #spawned do shortest = math.min(shortest, (spawned[i].started - spawned[i - 1].started) / 1e6) end
+  check(at_once == 1, 'the first refresh runs sync at once')
+  check(#spawned == 4, '30 status events at 100 ms spacing cause 4 syncs: one at once and one at the end of each second')
+  check(shortest >= 990, 'syncs that refreshes cause start at least one second apart')
+  messenger._timing.refresh_ms = 0
 end
 close_all()
 vim.system = real_system

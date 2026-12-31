@@ -1,10 +1,10 @@
 *straps-messenger.txt*  Encrypted phone messages for Straps
 
                                         *straps-messenger* *straps-messaging*
-Follow Straps sessions from your paired Android phone (|straps|). With
-|straps-messenger-session_sync| on, anyone with access to the paired app can
-read secrets in reviews and grant permissions. straps-suite turns sync on
-for existing pairs.
+Follow Straps sessions from your paired phone, with the Android app or the
+iOS app (|straps|). With |straps-messenger-session_sync| on, anyone with
+access to the paired app can read secrets in reviews and grant permissions.
+straps-suite turns sync on for existing pairs.
 
 The extension lives in the straps-messaging repository. Its Lua module is
 `straps_messenger`, its straps-suite key is `messenger`, and its commands
@@ -19,38 +19,58 @@ CONTENTS                                           *straps-messenger-contents*
   4. Quick start ....................... |straps-messenger-quickstart|
   5. Commands .......................... |straps-messenger-commands|
   6. Configuration ..................... |straps-messenger-config|
-  7. Data and privacy .................. |straps-messenger-privacy|
-  8. Troubleshooting ................... |straps-messenger-troubleshooting|
-  9. Upgrading ......................... |straps-messenger-upgrade|
+  7. Lua API ........................... |straps-messenger-api|
+  8. Data and privacy .................. |straps-messenger-privacy|
+  9. Troubleshooting ................... |straps-messenger-troubleshooting|
+ 10. Upgrading ......................... |straps-messenger-upgrade|
 
 ==============================================================================
 1. INTRODUCTION                                       *straps-messenger-intro*
 
-The extension connects Neovim to the Android app through three parts:
+The extension connects Neovim to the phone app through three parts:
 
   straps-message-client   The helper program. It pairs with the phone,
                           encrypts and decrypts messages, and keeps keys and
                           the inbox in the state directory.
   relay                   A server you run. It queues encrypted messages
                           while the phone or the machine is offline.
-  Android app             Reads messages and sends replies. See
+  Android app or iOS app  Reads messages and sends replies. For Android see
                   https://github.com/ducharmemp/straps-messaging-android
+                          The iOS app, Straps Messages for iOS, has its
+                          own repository.
 
 The Neovim side runs the helper for every network operation. It never
 contacts the relay itself.
 
-A conversation is the set of messages that share a `thread_id`. Each Straps
-session buffer gets its own `thread_id`, so the phone shows one conversation
-per session. With sync on, each loaded session buffer gets a random ID,
-including each subagent. Reopening a transcript starts a new conversation.
-Without sync, the ID is the first 32 hexadecimal characters of the SHA-256
-of "straps-messenger thread", a zero byte and the transcript's real path,
-so reopening the transcript later continues the same conversation. The ID
-is random when that path does not resolve or another session buffer holds
-the path ID. A buffer keeps its ID across transcript rollover.
-For each subagent, sync sends the parent conversation's ID and title and
-reports whether the subagent is working or idle. If Straps lacks a run
-state, sync reports unknown. The last report can outlive the session.
+A conversation is the set of records that share a `thread`. Each Straps
+session buffer gets its own `thread`, so the phone shows one conversation
+per session. A buffer gets its ID when Neovim first lists it or queues its
+first record. With sync on, that ID is random, also for each subagent, so
+reopening a transcript starts a new conversation. Without sync, the ID is
+the first 32 hexadecimal characters of the SHA-256 of "straps-messenger
+thread", a zero byte and the transcript's real path, so reopening the
+transcript later continues the same conversation. The ID is random when
+that path does not resolve or another session buffer holds the path ID. A
+buffer keeps its ID across transcript rollover and across `setup()` calls:
+a buffer that got a path ID keeps it when sync is turned on later.
+
+The session list gives the phone the status of each listed session:
+`working` during a run, `blocked` between the Straps events `StrapsBlocked`
+and `StrapsUnblocked` for the buffer, `idle` between runs, and `unknown` when
+Straps has set no run state. A second `setup()` call keeps the `blocked`
+status while `inbound_sessions` stays on; turning the option off drops it
+until the next `StrapsBlocked`. With sync on, the list also names each
+subagent's parent and each session's open requests. A session with more than
+16 open requests lists none of them, and the phone then keeps that session's
+requests open until each one closes. Each list entry carries `as_of`, the
+time at which its title, parent, status or open requests last changed, or a
+request last opened. `as_of` is at least one millisecond later than the time
+of the session's newest request, so the phone can close a request that is no
+longer listed. A `sync` that finds no such change sends the same list
+again, and the helper then encrypts no new `sessions` section and uses no
+send reservation for it. A `session.info` record carries a session's title
+and parent before the session's first record, and again when either value
+changes. A subagent keeps its last parent after the parent closes.
 
 ==============================================================================
 2. REQUIREMENTS                                *straps-messenger-requirements*
@@ -130,14 +150,14 @@ https://github.com/ducharmemp/straps-messaging#get-started. Then:
                                                         *:MessengerDraft*
 :MessengerDraft [text]
         Open an editable draft split that holds [text]. Drafts hold 1 to
-        65,536 bytes without NUL. The protocol accepts at most 8,192 UTF-8
-        bytes of text, so the helper rejects a longer message at send time.
+        65,536 bytes without NUL.
 
                                                         *:MessengerReply*
 :MessengerReply {id}
         Open a draft that replies to message {id}. {id} is the 32
         lowercase hexadecimal characters in the `id` line of a received
-        message. The helper rejects any other value at send time.
+        message. The draft travels as a `note` record whose `reply` member
+        holds {id}. The helper rejects any other value at send time.
 
                                                         *:MessengerSend*
 :[range]MessengerSend
@@ -145,32 +165,48 @@ https://github.com/ducharmemp/straps-messaging#get-started. Then:
         those lines; in a reply draft the reply target carries over. The
         command shows the text in a read-only split and asks for approval.
         Nothing is sent until you select `Send`. Outside a draft, a range is
-        required.
+        required. The text travels as one `note` record. When the relay
+        does not accept it, Neovim reports "Message queued, ..."
+        (|straps-messenger-troubleshooting|).
 
                                                         *:MessengerReceive*
 :MessengerReceive
-        Fetch every queued message from the relay, save each one before
-        acknowledging it, and show the newest 16 saved messages. Each
-        message shows a JSON line with its `id`, `reply_to` and, for a
-        message sent to a session from the phone, `thread_id`, then the
-        text. The command waits up to 65 seconds. After a timeout it opens
-        the messages saved before the timeout.
+        Fetch the queued envelopes from the relay, save their records
+        before acknowledging them, and show the newest 16 saved records.
+        Each record shows a JSON line with its `id`, `type`, `reply` and,
+        for a message sent to a session from the phone, `thread`, then the
+        text. The split shows `note.reply` and `session.send` records. The
+        helper also saves request answers and records of types that this
+        extension does not know; they take places on a page and are not
+        shown. The command waits up to 65 seconds. After a timeout it opens
+        the records saved before the timeout.
 
                                                         *:MessengerInbox*
 :MessengerInbox [offset]
-        Show up to 16 saved messages, newest first, without contacting the
-        relay. [offset] skips that many messages: use 16, 32 and so on for
-        older pages. New messages shift the pages. The helper keeps at most
-        4096 messages, fewer when their size would pass 64 MiB. It removes
-        the oldest message first. It removes a phone session message that
-        neither `sync` nor `reply` has returned only when no other message
-        remains to remove, so an old phone message can outlast newer ones.
+        Show up to 16 saved records, newest first, without contacting the
+        relay. [offset] skips that many records: use 16, 32 and so on for
+        older pages. New records shift the pages. The helper keeps at most
+        4096 records, fewer when their size would pass 64 MiB. It removes
+        the oldest record first. It removes a record that `sync` has not
+        yet handed over only when no other record remains to remove, so an
+        old phone message can outlast newer ones.
 
                                                         *:MessengerRetry*
 :MessengerRetry
-        Ask for confirmation, then resubmit every pending message under its
-        original ID and exact bytes. Use it only when you intend to submit
-        all pending messages.
+        Submit the pending envelopes now, in their original order, each
+        under its original ID and exact bytes. The command asks for no
+        confirmation. The helper keeps one ordered list of the envelopes
+        that the relay has not accepted, and submits the list by itself at
+        each `send` and each `sync`. After a submission that the relay
+        did not accept (no HTTP answer, or a refusal such as 429 for a
+        full phone mailbox), the helper starts the queue backoff: for 5
+        seconds, the same after every failure, a `send` only adds to the
+        list and reports `queued`, and a `sync` leaves the list alone. A
+        submission that the relay accepts ends the queue backoff. This
+        command submits at once, also during the backoff. With
+        |straps-messenger-inbound_sessions| off, no `sync` runs, so the
+        list waits for this command or for the next send after the
+        backoff.
 
                                                         *:MessengerWatch*
 :MessengerWatch
@@ -182,7 +218,9 @@ https://github.com/ducharmemp/straps-messaging#get-started. Then:
         `helper_too_old`. That option also makes the command check for a
         pairing and start the feature when it finds one, and the report adds
         "Phone sessions: STATUS", with STATUS one of the values that
-        `status()` returns.
+        `status()` returns. When the last `sync` reported envelopes that the
+        relay has not accepted, the report ends with "N envelopes pending
+        for the relay".
 
 ==============================================================================
 6. CONFIGURATION          *straps-messenger-config* *straps-messenger-options*
@@ -207,13 +245,48 @@ session_sync    (boolean, default false; straps-suite sets true)
         messages, assistant prose, questions and permission reviews from
         each loaded session to the paired phone. Subagents participate.
         Reopening a transcript starts a new thread without sending history.
-        The helper saves a queued fragment on disk for retry when sync
-        resumes. Exiting Neovim can lose fragments still in its memory queue.
+        Each item travels as one record: `session.message`,
+        `session.prompt`, `session.closed`, and `session.info` for a title
+        or a parent. One helper `send` call carries up to 64 queued records
+        and at most 900,000 encoded bytes; a record that would pass either
+        limit goes in the next call.
+        A session's records wait in Neovim's memory until a `sync` has
+        registered the session, and exiting Neovim loses the records still
+        in that queue. The queue holds at most 4,096 records and 8 MiB of
+        encoded records. Beyond either limit Neovim drops the oldest
+        `session.message` records that no `send` call holds, then the
+        oldest records of other extensions, and a `session.info`,
+        `session.prompt` or `session.closed` only when nothing else is
+        left; it warns with the count (|straps-messenger-troubleshooting|).
+        When the relay does not accept an envelope, the
+        helper saves it on disk and submits it again, in order, at its next
+        `send` or `sync`. During the queue backoff (|:MessengerRetry|),
+        which lasts 5 seconds after each failed submission, each
+        `send` reports `queued` without a relay request, and the first
+        `sync` after the backoff submits the saved envelopes.
+        Neovim does not send a record over 524,288 encoded
+        bytes, a message or request whose text is not valid UTF-8, or a
+        request whose text holds no character other than space, tab, line
+        feed and carriage return. When the helper refuses the input of a
+        `send` call (exit status 2), it stores nothing; Neovim sends that
+        call's records again one at a time and drops each record that the
+        helper refuses alone, with a warning
+        (|straps-messenger-troubleshooting|). After any other `send`
+        failure Neovim keeps the records and tries again every 5 seconds.
         Sync does not extend the relay's retention period.
 
-        The app checks for messages while in the foreground and, by
-        default, about every 15 minutes in the background. The Android
-        app's README covers refresh settings and alerts. Use the controls
+        When a request closes, Neovim sends `session.closed` with the
+        closing text, or with "Closed" when that text is not valid UTF-8 or
+        would pass the record size limit. A request that closes while the
+        pairing is absent sends no record; after the pairing returns, the
+        next `sync` lists the session without that request, and the phone
+        closes the request from the list.
+
+        The app checks for messages while in the foreground. In the
+        background the Android app checks about every 15 minutes by
+        default; the iOS app asks for a check no sooner than 15 minutes
+        later, and iOS decides when the check runs. Each app's README
+        covers refresh settings and alerts. Use the controls
         on a request to answer it from the phone. Check the scope of a
         permission before selecting it. Straps takes the first valid answer
         from the phone or Neovim. A late answer cannot start or steer a
@@ -258,19 +331,41 @@ inbound_sessions (boolean, default false; `session_sync` turns it on)
         While it runs, the |straps-messenger-watch| loop runs even when
         `watch` is false, but without "N new messages" notifications: with
         `watch` false, check |:MessengerInbox| yourself. After each wait
-        result the loop runs the helper's `sync` command. `sync` publishes the
-        session list to the relay when the list changed or is 30 minutes old,
-        and hands out phone messages for this Neovim's sessions. A phone
-        message reaches its session within one wait (about 8 seconds) of
-        arriving. When the relay or helper cannot wait, Neovim receives and
-        runs `sync` every 60 seconds. The phone shows a session as Live while
-        its list is under 2 hours old.
+        result the loop runs the helper's `sync` command. `sync` publishes
+        this machine's state to relay slots as sections: `sessions` (the
+        session list, with each session's status), `machine` (the host
+        name, and each Neovim's instance ID, working directory and session
+        count) and each section that another extension supplies
+        (|straps_messenger.section()|). The helper writes a section when its
+        content changed, at most once per 5 seconds per section, except
+        when a Neovim removes its registration (see Limitations). It touches
+        the `machine` slot every 60 seconds, and the phone reads from that
+        slot's age how long ago the editor last ran `sync`. `sync` also
+        hands out phone messages for this Neovim's sessions. A phone message
+        reaches its session within one wait (about 8 seconds) of arriving.
+        When the relay or helper cannot wait, Neovim receives and runs
+        `sync` every 60 seconds.
+
+        Neovim also runs `sync` when a session's status changes, when a
+        request opens or closes, and when an extension sets a section.
+        These events cause at most one `sync` per second: the first one
+        runs `sync` at once, and the events of the following second share
+        one `sync` at the end of that second. A session's first record
+        waits for that `sync`.
+        While a wait runs, Neovim ends the wait and runs `sync`. In the
+        60-second mode it runs one `sync` and leaves the time of the next
+        receive unchanged. When the helper holds a changed section back for
+        the 5-second limit, Neovim runs `sync` once more after the time that
+        the helper reports, under the same limit of one per second.
 
         Several Neovims can share one state directory. Each registers its own
         sessions; the phone lists the first 64 sessions across them, and a
-        phone message goes to the Neovim that holds its session. One Neovim
-        lists at most 64 sessions, the most recently focused ones. With sync
-        on, the helper can route request answers to sessions outside the list.
+        phone message goes to the Neovim that holds its session. Without
+        sync, one Neovim sends at most 64 sessions, the most recently
+        focused ones. With sync on, a Neovim sends all of its sessions and
+        sets `mirror` in the `sync` input, so the helper also routes phone
+        messages and request answers to its sessions outside the 64 that
+        the phone lists.
         The helper sorts the list it publishes by title, ignoring case,
         then by exact title, then by thread ID. The helper registers at
         most 16 Neovims per state directory and refuses `sync` from a 17th,
@@ -287,14 +382,14 @@ inbound_sessions (boolean, default false; `session_sync` turns it on)
         reason. The message stays in |:MessengerInbox|. See "Phone message
         for SESSION not delivered" in |straps-messenger-troubleshooting|
         for each reason. Phone text that steered a run which then ended
-        without a final answer waits for the next send, as typed steering
-        does. Neovim notifies when that happens.
+        without a final answer waits for the next send. Neovim notifies when
+        that happens. If a notice or an agent message was also left over,
+        Straps starts one more run that carries the phone text.
 
         Each `sync` takes the helper's lock once; a watch cycle runs `sync`
         again while the helper reports more records to deliver, for at most 16
-        `sync` calls per cycle. A `sync` that publishes the session list holds
-        the lock while it writes to the relay, for up to 15 seconds, and other
-        helper calls wait.
+        `sync` calls per cycle. A `sync` that writes sections holds the lock
+        while it writes to the relay, and other helper calls wait.
 
         Limitations:
         - The relay can delay a phone message. A message can start or steer
@@ -310,35 +405,48 @@ inbound_sessions (boolean, default false; `session_sync` turns it on)
           the delivery, the message stays only in |:MessengerInbox|.
         - Without sync, two Neovims holding the same transcript share its
           conversation. The helper chooses one to receive messages.
-        - When Neovim crashes, or its exit cannot reach the helper within 3
-          seconds, the phone shows its sessions as Live until another
-          Neovim runs `sync`, or for up to 2 hours. The next `sync` from
-          any Neovim reports messages to them as not delivered.
+        - At exit, Neovim waits up to 1 second for a `sync` that is still
+          running and stops it after that second, so that it cannot
+          register the sessions again. Neovim then runs a `sync` that
+          removes its sessions and waits up to 3 seconds for it. That
+          `sync` writes the changed sections at once, also within 5
+          seconds of their last change; turning `inbound_sessions` off in
+          `setup()` runs the same `sync`. When Neovim crashes, that call
+          does not finish within the 3 seconds, or the relay does not
+          accept its write (also while the helper backs off after a failed
+          request), its sessions stay in the list until another Neovim runs
+          `sync`. Until then no touch reaches the `machine` slot, so the
+          slot's age grows. The next `sync` from any Neovim reports
+          messages to those sessions as not delivered.
         - Where `/proc` is absent (macOS), a new process that reuses a
           crashed Neovim's PID keeps that Neovim's sessions listed.
         - A live Neovim in another PID namespace (a container) that shares the
           state directory looks dead to the helper, so another Neovim's `sync`
           removes its sessions until its next `sync`. The two Neovims then
-          change the list about every 8 seconds, and each change costs a list
-          write and a send reservation.
-        - List writes, sync fragments and manual sends share the same
-          2^20 send reservations. When they run out, pair again.
+          change the list at each `sync`, and each change costs a section
+          write and a send reservation, at most once per 5 seconds.
+        - Section writes, record chunks and manual sends share the same
+          2^20 send reservations. Each change of a session's title, parent,
+          status or open requests writes the `sessions` section, and so
+          does each request that opens, also one that closes before the
+          next `sync`; a `sync` without such a change uses no reservation
+          for it. Neovim warns when under 10 percent remain. When they run
+          out, pair again.
         - An agent that can run Lua in Neovim can call `steering.deliver` and
           so act as the phone. A process that can write the state directory,
           or run the helper against it, can do the same: it can add a record
           that the next `sync` delivers, or register a fake Neovim that takes
           a session's messages. Straps runs agent shell commands as your user,
           so an approved shell command can do this.
-        - A Neovim that runs an older version of this extension against
-          the same state directory shows "Skipped invalid helper messages"
-          for phone messages to sessions.
+        - Every Neovim that shares the state directory must run this
+          version of the extension (|straps-messenger-upgrade|).
 
         `require('straps_messenger').status()` returns the first of these
         that holds: `off` (option off), `helper_too_old` (the helper has no
-        `sync` command), `unpaired`, `relay_unsupported` (the relay cannot
-        store a session list), `watch_unsupported` (Neovim polls every 60
-        seconds), `retrying` (the session list or watch is failing), or
-        `running`.
+        `sync` command), `unpaired`, `relay_unsupported` (the relay has no
+        slots, so it cannot store the sections), `watch_unsupported` (Neovim
+        polls every 60 seconds), `retrying` (the section writes or the watch
+        are failing), or `running`.
 
 Example: >lua
     require('straps_messenger').setup({
@@ -351,7 +459,60 @@ sharing chat and reviews. Set `inbound_sessions` to false as well to stop
 phone input.
 
 ==============================================================================
-7. DATA AND PRIVACY         *straps-messenger-privacy* *straps-messenger-data*
+7. LUA API                                              *straps-messenger-api*
+
+Another extension sends its own data to the phone with `emit()` and
+`section()`. The phone stores a record type or a section name that it does
+not know and shows nothing for it. `status()` is described under
+|straps-messenger-inbound_sessions|.
+
+                                                    *straps_messenger.emit()*
+require('straps_messenger').emit({buf}, {type}, {body})
+        Queue one record of {type} whose `body` is the table {body}, which
+        follows the table rules of |straps_messenger.section()| without
+        the 2,048-byte limit. The call needs
+        |straps-messenger-session_sync| on and a pairing. With a loaded
+        Straps session buffer as {buf}, the record carries that session's
+        `thread` and travels as a session record does: after the session's
+        `session.info`, and once a `sync` has registered the session. With
+        nil as {buf}, the record carries no `thread`. {type} holds 1 to 64
+        characters from a-z, 0-9, ".", "_" and "-". The call refuses a
+        {type} that starts with "session." or "note." or equals "note", a
+        {body} with text that is not valid UTF-8, and a record over 524,288
+        encoded bytes. It returns the record's `id`, or nil and an error
+        text. When the helper refuses the record at send time, Neovim drops
+        it with a warning (|straps-messenger-troubleshooting|).
+
+                                                 *straps_messenger.section()*
+require('straps_messenger').section({name}, {body})
+        Store the table {body} as this Neovim's part of the section {name}
+        for the next `sync`, and run `sync`. The call needs
+        |straps-messenger-inbound_sessions| on. The helper publishes the
+        section as `{"instances":[{"id","body"}]}`, with one entry for each
+        Neovim that supplied a body. {name} follows the {type} character
+        rule and must not be "sessions" or "machine". {body} is a table
+        whose keys are all strings; an empty table is an empty object. Each
+        table inside it has either string keys only or the keys 1 to n
+        without holes. Tables nest at most 32 levels, counting {body}. The
+        JSON encoding holds at most 2,048 bytes and valid UTF-8 text. The
+        call returns nil and an error text for a {body} that breaks a rule.
+        The helper measures the 2,048 bytes in its own JSON encoding, which
+        is longer than Neovim's for some numbers (`1e-05` becomes
+        `0.00001`); it leaves out a section that passes the limit there,
+        publishes the others, and Neovim shows "Section NAME not published:
+        ..." (|straps-messenger-troubleshooting|). A nil
+        {body} removes the section. The call returns true, or nil and an
+        error text. A stored body lasts until Neovim exits. One Neovim
+        holds at most 14 names: the helper has 16 slots per pair and uses
+        two for `sessions` and `machine`. The call returns an error for a
+        15th name. The names of every Neovim that shares the state
+        directory use the same 14 slots, and a name keeps its slot for 7
+        days after its last write; a name that finds no free slot appears
+        in "Section NAME not published: ..."
+        (|straps-messenger-troubleshooting|).
+
+==============================================================================
+8. DATA AND PRIVACY         *straps-messenger-privacy* *straps-messenger-data*
 
 Messages go only to the relay you configure. The helper encrypts each
 message with a key that the relay never holds.
@@ -371,12 +532,16 @@ What the relay can read:
   learn when the editor is open, and the proxy learns from which IP address.
   On a relay shared with other pairs, a client that holds receive tokens for 8
   routes can count the relay's waiting requests and so tell when watch runs.
-- With |straps-messenger-inbound_sessions| on, the times at which the
-  session list changes (a session opens, closes or is renamed), a write every
-  30 minutes, a retry at each backoff step while writes fail, and one write an
-  hour while the relay does not support session lists. The helper pads each
-  list to the same size. The relay cannot tell how many sessions a list holds
-  or how long their titles are.
+- With |straps-messenger-inbound_sessions| on, the slot number of each
+  section, which of four sizes (1,024, 4,096, 16,384 or 40,960 bytes) the
+  helper padded it to, and the time of each write and touch. The helper
+  writes a section when its content changes: a session opens, closes, is
+  renamed or changes status, or a request opens or closes. It touches the
+  `machine` slot every 60 seconds while a Neovim runs `sync` and each other
+  slot every 30 minutes, retries a failed write after 30 seconds, doubling
+  per failure up to 15 minutes, and tries once an hour while the relay does
+  not support slots. The padding
+  hides most of a section's length.
 - During pairing: the slot ID, `SHA-256(W)`, `W` and the commitment `c`,
   which derive from the pairing code or the machine's secret nonce, plus
   public keys, ciphertext and authentication tags. Each code-derived value
@@ -386,8 +551,9 @@ What the relay can read:
 - During pairing: the timing of each message and whether the machine wrote
   its final message.
 
-What the relay cannot read: `text`, the session title (`from`), `thread_id`,
-`reply_to`, the phone's `seq` and `sent_at`, and the session list.
+What the relay cannot read: the records (their `type`, `thread`, `text`,
+titles and request IDs), each chunk's `seq` and `sent_at`, and the content of
+every section.
 
 With |straps-messenger-session_sync| on, the phone receives submitted chat,
 assistant replies, questions, permission choices and full reviews. Tool
@@ -396,24 +562,31 @@ paired app can answer questions and grant permissions with the offered
 scopes. Existing pairs gain that access when you enable sync. Straps sends
 answers to agent questions to the session's provider.
 
-What the session list sends: with `inbound_sessions` on, the title and
-`thread_id` of every listed session go to the relay, encrypted, at the times
-described above. Straps sends ordinary phone chat to the session's provider
-as text you typed. Anyone holding the paired phone can start and steer your
-sessions. Only the request controls can answer a permission prompt.
+What the sections send: with `inbound_sessions` on, the following leave the
+machine encrypted, at the times described above, and the phone decrypts
+them: the title, `thread` and status of every listed session; the machine's
+host name; and, for each running Neovim, its instance ID, its working
+directory (cut to 256 bytes) and its session count. With `session_sync` on,
+each subagent's parent and the request IDs of each session's open requests
+travel too. A body that another extension passes to `section()` or `emit()`
+travels the same way. Straps sends ordinary phone chat to the session's
+provider as text you typed. Anyone holding the paired phone can start and
+steer your sessions. Only the request controls can answer a permission
+prompt.
 
 What stays on the machine: the state directory holds the keys, the plaintext
-of received messages and, with `inbound_sessions` on, the titles and thread
-IDs of the sessions each running Neovim lists, with mode 0700 and files with
-mode 0600. The helper does not encrypt it at rest; protect it with your
-account and disk encryption.
+of received records, the envelopes that the relay has not accepted yet and,
+with `inbound_sessions` on, what each running Neovim registered (its
+sessions with their titles, thread IDs and statuses, its working directory
+and its sections), with mode 0700 and files with mode 0600. The helper does
+not encrypt it at rest; protect it with your account and disk encryption.
 
 Static keys give no forward secrecy. The full protocol, including what the
 relay learns, is in
 https://github.com/ducharmemp/straps-messaging/blob/main/PROTOCOL.md
 
 ==============================================================================
-8. TROUBLESHOOTING                          *straps-messenger-troubleshooting*
+9. TROUBLESHOOTING                          *straps-messenger-troubleshooting*
 
 Each notification from this extension starts with "straps-messenger: ", which
 the headings below omit. The noun is singular when N is 1. Straps sends the
@@ -423,20 +596,76 @@ message that starts with "straps: ".
         Neovim cannot run `helper`. Put `straps-message-client` on `PATH`
         or set `helper` to its absolute path.
 
-"Helper failed (1): ..."
-        The helper exited with an error. The text after the colon is its
-        message. A send that the relay refuses or cannot reach keeps the
-        message pending for |:MessengerRetry|. The helper does not save a
-        message that it rejects as invalid or that exceeds its pending
-        limit.
+"Helper failed (N): ..."
+        The helper exited with status N. The text after the colon is its
+        message. Status 2 means that the helper refused the input of a
+        `send`, for example a |:MessengerReply| target that is not 32
+        lowercase hexadecimal characters; it stored nothing, and the same
+        input fails again. Status 1 covers every other error.
+
+"Message queued, because the relay did not accept it (...). ..."
+        The helper encrypted the |:MessengerSend| text and the relay
+        refused it or could not be reached. The text in parentheses is the
+        relay error, or "queue backoff is active; ..." when the helper made
+        no request because the relay did not accept an earlier submission.
+        The helper keeps the envelope. |:MessengerRetry| submits it now.
+        Otherwise the helper submits it, in order, with the next `send` or
+        `sync` after the queue backoff, which lasts 5 seconds after each
+        failed submission. With
+        |straps-messenger-inbound_sessions| off no `sync` runs, so the
+        envelope waits for |:MessengerRetry| or the next send.
+
+"Invalid send receipt"
+        The helper printed `send` output that the extension cannot read.
+        Check that the helper and the extension come from the same release
+        (|straps-messenger-upgrade|).
+
+"The relay did not accept session records (...). ..."
+        The same condition for |straps-messenger-session_sync| records. The
+        helper keeps the envelopes and submits them in order at its next
+        `send` or `sync`. During the queue backoff that the entry above
+        describes, each `send` reports `queued` without a relay request,
+        and the first `sync` after the backoff submits the envelopes.
+        Neovim reports each outage once.
+
+"Session sync send failed. Retrying: ..."
+        The helper's `send` failed or printed output that the extension
+        cannot read. The text after the colon is the error. Neovim keeps
+        the records and sends them again after 5 seconds, then after twice
+        the last delay, up to 5 minutes, while the same error repeats. A
+        different error shows this notice again and starts at 5 seconds,
+        and so does the first error after a `send` that worked. Input that
+        the helper refuses with exit status 2 does not cause this notice;
+        see the next entry.
+
+"The helper refused a TYPE record for SESSION, and the phone does not ..."
+        The helper refused one |straps-messenger-session_sync| record with
+        exit status 2, for example a record that breaks the record rules
+        or passes the stream limits of 16 chunks. The text after the colon
+        is the helper's error. Neovim dropped that record, and the later
+        records go on. SESSION is the session's title, its thread ID when
+        its buffer is closed, or "no session" for a record without a
+        thread. Answer a dropped request in Neovim. Report the error text
+        as a bug unless it names the stream limits.
+
+"A TYPE for SESSION holds text that is not valid UTF-8, and the phone ..."
+        A message or a request of the session SESSION holds bytes that are
+        not valid UTF-8. Neovim did not queue it. Answer such a request in
+        Neovim.
+
+"A TYPE record over 524,288 encoded bytes was not sent to the phone."
+        One session message or request review exceeds what a stream of
+        chunks holds. The phone does not receive it. Answer a request of
+        that size in Neovim.
 
 "Select lines or open MessengerDraft first"
         |:MessengerSend| ran outside a draft without a range.
 
 "Skipped invalid helper messages"
         The helper returned a record with an unexpected shape. The command
-        shows the valid records. An older version of this extension shows
-        it for phone messages to sessions; update the extension.
+        shows the valid records. A helper from another release causes it;
+        update the helper and the extension together
+        (|straps-messenger-upgrade|).
 
 "Watch stopped (relay or helper does not support waiting)"
         Three waits in a row each returned within a second with no message.
@@ -505,12 +734,53 @@ message that starts with "straps: ".
           and refuses every start; open a new session.
         - "a context operation is active": send the message again after the
           operation ends.
+        - "an image waits for approval": answer the image question, then send
+          the message again.
         - "session stopped before the message could steer it": you stopped
           or closed the session while it waited for |:StrapsSendNow|.
         - "empty message": the text held no non-space character.
         - "error: ...": Straps raised an error while entering the message,
           for example because the session buffer is not modifiable.
           Correct the cause shown, then send the message again.
+
+"Phone answer for SESSION dropped (REASON)."
+        The phone answered a request and the answer did not reach it.
+        REASON is one of the reasons above. Answer the request in Neovim.
+
+"Phone answer for SESSION dropped: REASON"
+        |straps-messenger-session_sync| received a phone answer for the
+        session SESSION and did not apply it. Neovim shows one such notice
+        per answer. Answer the request in Neovim if it is still open. The
+        reasons:
+        - "the request is unknown or already closed": the request was
+          answered or closed before the answer arrived, for example in
+          Neovim.
+        - "the request belongs to another session": the answer names a
+          request of another thread.
+        - "session sync is not active": the pairing is absent.
+        - "the answer must hold either a choice or a text",
+          "choice N is out of range for M choices", "the request takes no
+          free text" or "the text must hold 1 to 8,192 bytes without NUL":
+          the answer does not fit the request. Report it as a bug in the
+          app.
+        - "Neovim did not accept it": Straps refused the answer, for
+          example because the request was decided at that moment.
+        - "error: ...": Straps raised an error while applying the answer.
+          Report the error text as a bug.
+
+"N queued records for the phone dropped, oldest session messages first, ..."
+        More than 4,096 records or 8 MiB waited in Neovim for the helper,
+        because `sync` or `send` kept failing or the sessions produced
+        records faster than the helper took them. Neovim dropped N records
+        and the phone does not receive them. The notice appears at most
+        once per minute and counts the records dropped since the notice
+        before it.
+
+"Session records have waited more than 60 seconds for the phone (N ..."
+        N records of sessions that no `sync` has registered yet have
+        waited while `sync` failed. The text after the colon is the `sync`
+        error. Neovim keeps the records and sends them after a `sync`
+        succeeds. The notice appears once until a `sync` succeeds.
 
 "Phone message delivery failed: ..."
 "Session sync handling failed: ..."
@@ -532,7 +802,10 @@ message that starts with "straps: ".
         directory list 64 sessions before this one's. "64 more recently
         focused sessions are listed": this Neovim lists at most 64.
         "another session holds their thread": two buffers hold the same
-        thread ID; the phone lists the more recently focused one.
+        thread ID; the phone lists the more recently focused one. With
+        |straps-messenger-session_sync| on, Neovim sends all of its
+        sessions and shows only the third notice; the phone still lists at
+        most 64 sessions and shows no notice for the others.
 
 "N unread phone messages pruned from the full inbox."
         The inbox reached its limit while phone messages waited for their
@@ -549,20 +822,52 @@ message that starts with "straps: ".
         Straps added the text to the transcript and started no run. The
         next send includes it.
 
-"N phone messages dropped as repeats ..."
-        The helper dropped phone messages whose sequence number it had
+"N phone envelopes dropped as repeats ..."
+        The helper dropped phone envelopes whose sequence number it had
         already passed. Either the pairing document was imported again after
         the app lost its data (pair again), or the relay served old records,
         for example from a restored backup.
 
-"Session list not published; retrying: ..."
-        The relay refused or did not answer the session list write, or the
-        helper could not encode the list. The helper retries with a growing
-        delay of up to 15 minutes, and phone messages keep arriving. "send
-        reservations exhausted" does not clear with retries: pair again
-        (|straps-messenger-requirements|).
+"N phone envelopes dropped, because the helper could not decrypt or ..."
+        The helper acknowledged and dropped envelopes that failed
+        authentication or parsing. An envelope that the phone queued before
+        the protocol upgrade causes this once. If it repeats, pair again.
 
-"The relay does not support session lists, ..."
+"Session state not published; retrying: ..."
+        The relay refused or did not answer a section write, or the helper
+        could not encode a section. The text after the colon is the
+        helper's error. The helper starts the slot backoff: it retries
+        after 30 seconds, doubling per consecutive failure up to 15
+        minutes, and only a section write that the relay accepts ends it.
+        The slot backoff does not delay messages: the helper keeps
+        submitting queued envelopes, and phone messages keep arriving. An
+        error that starts with "pending submission failed:" means that the
+        relay did not answer a queued envelope's submission; the helper
+        skipped the section writes of that one `sync` and retries the
+        envelope under the queue backoff (|:MessengerRetry|). An error
+        that says the send reservations are used up does not clear with
+        retries: pair again (|straps-messenger-requirements|).
+
+"Section NAME not published: ERROR"
+        The helper did not publish the section NAME that an extension set
+        with `section()`. It published the other sections and the session
+        list. "all 16 slots hold other sections": the pair's 16 slots are
+        in use by the sections of other Neovims that share the state
+        directory, or by names whose last write is less than 7 days old.
+        "body exceeds 2048 bytes": the body passes the limit in the
+        helper's JSON encoding. "body is not an object": the body did not
+        encode as a JSON object. Neovim reports each section once, and
+        again when its error changes or returns after a `sync` without it.
+        A `sync` that ended its section writes early (a failed write, the
+        slot backoff, or a relay without slots) did not examine every
+        section, so Neovim keeps the errors it remembers through it.
+
+"N send reservations of 1,048,576 left for this pair. ..."
+        Under 10 percent of the pair's send reservations remain. Each sent
+        chunk and each section write uses one. Pair again
+        (|straps-messenger-requirements|) before they run out.
+
+"The relay does not support slots, ..."
         Upgrade the relay (|straps-messenger-upgrade|).
 
 "Phone sessions need a straps-message-client with the sync command, ..."
@@ -573,15 +878,22 @@ The phone shows "Not approved on relay yet"
         relay on the phone and approve them, then run |:MessengerRetry|.
 
 ==============================================================================
-9. UPGRADING                                        *straps-messenger-upgrade*
+10. UPGRADING                                       *straps-messenger-upgrade*
 
-Update the Android app first, then the relay, then the helper, then this
-extension together with Straps. The full procedure and its verification step
-are at https://github.com/ducharmemp/straps-messaging#upgrading
+Message protocol version 6 replaces versions 1 to 5, and no part reads the
+earlier versions. Update the relay, the helper, this extension together
+with Straps, and the phone app at the same time. The full procedure and its
+verification step are at
+https://github.com/ducharmemp/straps-messaging#upgrading
 
-Close older Neovims sharing the pairing before enabling sync. An older
-client can display a request or answer as chat. Sync trusts the existing
-pair and assigns each live session a new conversation.
+Close every Neovim that shares the pairing before the update. The update
+keeps the pairs and the helper's inbox. It drops the envelopes that were
+pending on either device and the phone's history. The helper drops an
+envelope that was queued in an earlier format at its first receive, and
+Neovim reports "N phone envelopes dropped, because ...".
+
+Sync trusts the existing pair and assigns each live session a new
+conversation.
 
 |straps-messenger-watch| needs the relay and the helper from the release that
 added it, or a later one. With an older relay or helper, watch stops unless

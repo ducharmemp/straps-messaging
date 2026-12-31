@@ -390,37 +390,40 @@ async fn duplicate_submit_wakes_waiter() {
 }
 
 #[tokio::test]
-async fn latest_slot_replaces_and_expires() {
+async fn slot_replaces_and_expires() {
     const TTL: u64 = 604_800_000;
     let (_backend, _directory, store, port) = start_backend().await;
     let route = "00000000000000000000000000000011";
     let first = "00000000000000000000000000000022";
     let second = "00000000000000000000000000000033";
     check(
-        "latest-empty",
-        store.get_latest(route, 100).await.unwrap().is_none(),
-    );
-    store.put_latest(route, first, b"\0one", 100).await.unwrap();
-    check(
-        "latest-read",
-        store.get_latest(route, 100).await.unwrap() == Some((first.to_owned(), b"\0one".to_vec())),
+        "slot-empty",
+        store.get_slot(route, 3, 100).await.unwrap().is_none(),
     );
     store
-        .put_latest(route, second, b"two\xff", 200)
+        .put_slot(route, 3, first, b"\0one", 100)
         .await
         .unwrap();
     check(
-        "latest-replaced",
-        store.get_latest(route, 200).await.unwrap()
+        "slot-read",
+        store.get_slot(route, 3, 100).await.unwrap() == Some((first.to_owned(), b"\0one".to_vec())),
+    );
+    store
+        .put_slot(route, 3, second, b"two\xff", 200)
+        .await
+        .unwrap();
+    check(
+        "slot-replaced",
+        store.get_slot(route, 3, 200).await.unwrap()
             == Some((second.to_owned(), b"two\xff".to_vec())),
     );
     check(
-        "latest-live-before-deadline",
-        store.get_latest(route, 199 + TTL).await.unwrap().is_some(),
+        "slot-live-before-deadline",
+        store.get_slot(route, 3, 199 + TTL).await.unwrap().is_some(),
     );
     check(
-        "latest-expired-at-deadline",
-        store.get_latest(route, 200 + TTL).await.unwrap().is_none(),
+        "slot-expired-at-deadline",
+        store.get_slot(route, 3, 200 + TTL).await.unwrap().is_none(),
     );
     let mut conn = redis::Client::open(format!("redis://127.0.0.1:{port}/"))
         .unwrap()
@@ -428,46 +431,46 @@ async fn latest_slot_replaces_and_expires() {
         .await
         .unwrap();
     let ttl: i64 = redis::cmd("PTTL")
-        .arg(format!("straps-relay:v1:latest:{route}"))
+        .arg(format!("straps-relay:v1:slot:{route}:3"))
         .query_async(&mut conn)
         .await
         .unwrap();
     check(
-        "latest-key-expiry",
+        "slot-key-expiry",
         ttl as u64 > TTL - 60_000 && ttl as u64 <= TTL,
     );
     for (name, value) in [
-        ("latest-invalid-short", b"0".to_vec()),
+        ("slot-invalid-short", b"0".to_vec()),
         (
-            "latest-invalid-stamp",
+            "slot-invalid-stamp",
             format!("{:020}{first}x", 0)
                 .replacen('0', "a", 1)
                 .into_bytes(),
         ),
         (
-            "latest-invalid-id",
+            "slot-invalid-id",
             format!("{:020}{}x", u64::MAX, "G".repeat(32)).into_bytes(),
         ),
         (
-            "latest-invalid-upper-id",
+            "slot-invalid-upper-id",
             format!("{:020}{}x", u64::MAX, "A".repeat(32)).into_bytes(),
         ),
         (
-            "latest-invalid-empty-payload",
+            "slot-invalid-empty-payload",
             format!("{:020}{first}", u64::MAX).into_bytes(),
         ),
     ] {
         let _: () = redis::cmd("SET")
-            .arg(format!("straps-relay:v1:latest:{route}"))
+            .arg(format!("straps-relay:v1:slot:{route}:3"))
             .arg(value)
             .query_async(&mut conn)
             .await
             .unwrap();
-        check(name, store.get_latest(route, 100).await.is_err());
+        check(name, store.get_slot(route, 3, 100).await.is_err());
     }
     check(
-        "latest-oversize",
-        crate::store::decode_latest(
+        "slot-oversize",
+        crate::store::decode_slot(
             [
                 format!("{:020}{first}", u64::MAX).into_bytes(),
                 vec![0; 64 * 1024 + 1],
@@ -478,8 +481,8 @@ async fn latest_slot_replaces_and_expires() {
         .is_err(),
     );
     check(
-        "latest-max-size",
-        crate::store::decode_latest(
+        "slot-max-size",
+        crate::store::decode_slot(
             [
                 format!("{:020}{first}", u64::MAX).into_bytes(),
                 vec![0; 64 * 1024],
@@ -489,4 +492,133 @@ async fn latest_slot_replaces_and_expires() {
         )
         .is_ok_and(|value| value.is_some()),
     );
+}
+
+#[tokio::test]
+async fn slot_listing_reports_id_and_age_until_expiry() {
+    const TTL: u64 = 604_800_000;
+    let (_backend, _directory, store, _port) = start_backend().await;
+    let route = "00000000000000000000000000000011";
+    let first = "00000000000000000000000000000022";
+    let second = "00000000000000000000000000000033";
+    check(
+        "slot-list-empty",
+        store.list_slots(route, 100).await.unwrap().is_empty(),
+    );
+    store.put_slot(route, 0, first, b"a", 1_000).await.unwrap();
+    store
+        .put_slot(route, 15, second, b"b", 5_000)
+        .await
+        .unwrap();
+    let entry = |n, id: &str, age| crate::store::SlotEntry {
+        n,
+        id: id.to_owned(),
+        age,
+    };
+    check(
+        "slot-list-entries",
+        store.list_slots(route, 8_999).await.unwrap()
+            == vec![entry(0, first, 7), entry(15, second, 3)],
+    );
+    store.put_slot(route, 0, first, b"a", 8_000).await.unwrap();
+    check(
+        "slot-list-touch-resets-age",
+        store.list_slots(route, 9_000).await.unwrap()[0] == entry(0, first, 1),
+    );
+    check(
+        "slot-list-drops-expired",
+        store.list_slots(route, 5_000 + TTL).await.unwrap()
+            == vec![entry(0, first, (TTL - 3_000) / 1000)],
+    );
+    check(
+        "slot-other-number-empty",
+        store.get_slot(route, 1, 9_000).await.unwrap().is_none(),
+    );
+}
+
+#[tokio::test]
+async fn peek_many_and_ack_through() {
+    let (_backend, _directory, store, _port) = start_backend().await;
+    let route = "00000000000000000000000000000011";
+    let ids: Vec<String> = (1..=4).map(|n| format!("{n:032x}")).collect();
+    let tokens: Vec<String> = (1..=4).map(|n| format!("{:032x}", n + 16)).collect();
+    check(
+        "peek-many-empty",
+        store
+            .apply(route, Operation::PeekMany(32), 100)
+            .await
+            .unwrap()
+            == Outcome::Empty,
+    );
+    for (id, token) in ids.iter().zip(&tokens) {
+        store
+            .apply(
+                route,
+                Operation::Put {
+                    id,
+                    token,
+                    payload: id.as_bytes(),
+                },
+                100,
+            )
+            .await
+            .unwrap();
+    }
+    let read = |limit| {
+        let store = store.clone();
+        async move {
+            match store
+                .apply(route, Operation::PeekMany(limit), 100)
+                .await
+                .unwrap()
+            {
+                Outcome::Messages(frames) => frames
+                    .into_iter()
+                    .map(|frame| (frame.id, frame.token, frame.payload))
+                    .collect::<Vec<_>>(),
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+    };
+    let expected = |range: std::ops::Range<usize>| {
+        range
+            .map(|n| {
+                (
+                    ids[n].clone(),
+                    tokens[n].clone(),
+                    ids[n].clone().into_bytes(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    check("peek-many-all", read(32).await == expected(0..4));
+    check("peek-many-limit", read(2).await == expected(0..2));
+    check(
+        "peek-many-rejects-33",
+        store
+            .apply(route, Operation::PeekMany(33), 100)
+            .await
+            .is_err(),
+    );
+    check(
+        "ack-through-third",
+        store
+            .apply(route, Operation::Ack(&tokens[2]), 100)
+            .await
+            .unwrap()
+            == Outcome::Acknowledged,
+    );
+    check(
+        "ack-through-leaves-fourth",
+        read(32).await == expected(3..4),
+    );
+    check(
+        "ack-removed-token-missing",
+        store
+            .apply(route, Operation::Ack(&tokens[0]), 100)
+            .await
+            .unwrap()
+            == Outcome::Missing,
+    );
+    check("ack-missing-keeps-queue", read(32).await == expected(3..4));
 }

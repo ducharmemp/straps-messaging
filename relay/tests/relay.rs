@@ -275,14 +275,14 @@ impl Relay {
         send(self.delete(route.id, ack).bearer_auth(token(route.receive)))
     }
 
-    fn latest_url(&self, route: &str) -> String {
-        format!("{}/latest", self.url(route))
+    fn slot_zero_url(&self, route: &str) -> String {
+        format!("{}/slots/0", self.url(route))
     }
 
-    fn latest_put(&self, route: &str, message: Option<&str>, body: Vec<u8>) -> RequestBuilder {
+    fn slot_zero_put(&self, route: &str, message: Option<&str>, body: Vec<u8>) -> RequestBuilder {
         let request = self
             .client
-            .put(self.latest_url(route))
+            .put(self.slot_zero_url(route))
             .header(CONTENT_TYPE, "application/octet-stream")
             .body(body);
         match message {
@@ -291,8 +291,8 @@ impl Relay {
         }
     }
 
-    fn latest_get(&self, route: &str) -> RequestBuilder {
-        self.client.get(self.latest_url(route))
+    fn slot_zero_get(&self, route: &str) -> RequestBuilder {
+        self.client.get(self.slot_zero_url(route))
     }
 
     fn slot_url(&self, slot: &str, index: &str) -> String {
@@ -563,7 +563,7 @@ fn encrypted_bytes_survive_restarts_and_backend_outage_returns_503() {
     status(
         send(
             sender
-                .latest_put(route.id, Some(&id(3)), b"x".to_vec())
+                .slot_zero_put(route.id, Some(&id(3)), b"x".to_vec())
                 .bearer_auth(token(route.send)),
         ),
         503,
@@ -571,7 +571,7 @@ fn encrypted_bytes_survive_restarts_and_backend_outage_returns_503() {
     status(
         send(
             recipient
-                .latest_get(route.id)
+                .slot_zero_get(route.id)
                 .bearer_auth(token(route.receive)),
         ),
         503,
@@ -1204,7 +1204,7 @@ fn one_submit_wakes_every_waiter_on_the_route() {
 }
 
 #[track_caller]
-fn latest(response: Response, id: &str, body: &[u8]) {
+fn stored(response: Response, id: &str, body: &[u8]) {
     let response = status(response, 200);
     let actual_id = response
         .headers()
@@ -1226,34 +1226,34 @@ fn latest(response: Response, id: &str, body: &[u8]) {
 }
 
 #[test]
-fn latest_slot_replaces_one_envelope_per_route() {
+fn slot_replaces_one_envelope() {
     let fixture = Fixture::running();
     let relay = &fixture.relay;
     let [route, reverse, _, _] = ROUTES;
     let put = |message: Option<&str>, body: Vec<u8>, bearer: &str| {
         send(
             relay
-                .latest_put(route.id, message, body)
+                .slot_zero_put(route.id, message, body)
                 .bearer_auth(bearer),
         )
     };
-    let get = |bearer: &str| send(relay.latest_get(route.id).bearer_auth(bearer));
+    let get = |bearer: &str| send(relay.slot_zero_get(route.id).bearer_auth(bearer));
     status(get(&token(route.receive)), 204);
     status(
         put(Some(&id(1)), b"first\0".to_vec(), &token(route.send)),
         204,
     );
-    latest(get(&token(route.receive)), &id(1), b"first\0");
+    stored(get(&token(route.receive)), &id(1), b"first\0");
     status(
         put(Some(&id(2)), b"second".to_vec(), &token(route.send)),
         204,
     );
-    latest(get(&token(route.receive)), &id(2), b"second");
+    stored(get(&token(route.receive)), &id(2), b"second");
     status(relay.receive(route), 204);
     status(
         send(
             relay
-                .latest_get(reverse.id)
+                .slot_zero_get(reverse.id)
                 .bearer_auth(token(reverse.receive)),
         ),
         204,
@@ -1262,13 +1262,17 @@ fn latest_slot_replaces_one_envelope_per_route() {
     status(put(Some(&id(3)), b"x".to_vec(), &token(route.receive)), 401);
     status(put(Some(&id(3)), b"x".to_vec(), &token(reverse.send)), 401);
     status(
-        send(relay.latest_put(route.id, Some(&id(3)), b"x".to_vec())),
+        send(relay.slot_zero_put(route.id, Some(&id(3)), b"x".to_vec())),
         401,
     );
     status(get(&token(route.send)), 401);
-    status(send(relay.latest_get(route.id)), 401);
+    status(send(relay.slot_zero_get(route.id)), 401);
     status(
-        send(relay.latest_get(&id(0)).bearer_auth(token(route.receive))),
+        send(
+            relay
+                .slot_zero_get(&id(0))
+                .bearer_auth(token(route.receive)),
+        ),
         401,
     );
     status(put(None, b"x".to_vec(), &token(route.send)), 400);
@@ -1285,7 +1289,7 @@ fn latest_slot_replaces_one_envelope_per_route() {
     status(
         send(
             relay
-                .latest_put(route.id, Some(&id(3)), b"x".to_vec())
+                .slot_zero_put(route.id, Some(&id(3)), b"x".to_vec())
                 .header("message-id", id(5))
                 .bearer_auth(token(route.send)),
         ),
@@ -1303,7 +1307,7 @@ fn latest_slot_replaces_one_envelope_per_route() {
         send(
             relay
                 .client
-                .put(relay.latest_url(route.id))
+                .put(relay.slot_zero_url(route.id))
                 .header(CONTENT_TYPE, "text/plain")
                 .header("message-id", id(3))
                 .body("x")
@@ -1315,7 +1319,7 @@ fn latest_slot_replaces_one_envelope_per_route() {
         send(
             relay
                 .client
-                .put(relay.latest_url(route.id))
+                .put(relay.slot_zero_url(route.id))
                 .header("message-id", id(3))
                 .body("x")
                 .bearer_auth(token(route.send)),
@@ -1326,32 +1330,32 @@ fn latest_slot_replaces_one_envelope_per_route() {
         send(
             relay
                 .client
-                .delete(relay.latest_url(route.id))
+                .delete(relay.slot_zero_url(route.id))
                 .bearer_auth(token(route.send)),
         ),
         405,
     );
-    latest(get(&token(route.receive)), &id(2), b"second");
+    stored(get(&token(route.receive)), &id(2), b"second");
     let exact = vec![0x5a; MAX_MESSAGE_BYTES];
     status(put(Some(&id(4)), exact.clone(), &token(route.send)), 204);
-    latest(get(&token(route.receive)), &id(4), &exact);
+    stored(get(&token(route.receive)), &id(4), &exact);
     check!(
         fixture
             .redis_keys()
             .iter()
-            .any(|key| key == format!("straps-relay:v1:latest:{}", route.id).as_bytes())
+            .any(|key| key == format!("straps-relay:v1:slot:{}:0", route.id).as_bytes())
     );
 }
 
 #[test]
-fn stalled_latest_upload_times_out() {
+fn stalled_slot_upload_times_out() {
     use std::io::Read as _;
     let fixture = Fixture::running();
     let route = ROUTES[0];
     let mut stream = raw_request(
         &fixture.relay,
         &format!(
-            "PUT /v1/mailboxes/{}/latest HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {}\r\nMessage-Id: {}\r\nContent-Type: application/octet-stream\r\nContent-Length: 100\r\n\r\n",
+            "PUT /v1/mailboxes/{}/slots/0 HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {}\r\nMessage-Id: {}\r\nContent-Type: application/octet-stream\r\nContent-Length: 100\r\n\r\n",
             route.id,
             token(route.send),
             id(1)
@@ -1360,4 +1364,230 @@ fn stalled_latest_upload_times_out() {
     let mut head = [0u8; 12];
     stream.read_exact(&mut head).unwrap();
     check_eq!(&head[9..12], b"408");
+}
+
+fn frames(response: Response) -> Vec<(String, String, Vec<u8>)> {
+    let response = status(response, 200);
+    let content = response
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    check_eq!(content.as_deref(), Some("application/octet-stream"));
+    let body = response.bytes().unwrap().to_vec();
+    let mut rest = body.as_slice();
+    let mut frames = Vec::new();
+    while !rest.is_empty() {
+        let length = u32::from_be_bytes(rest[64..68].try_into().unwrap()) as usize;
+        frames.push((
+            String::from_utf8(rest[..32].to_vec()).unwrap(),
+            String::from_utf8(rest[32..64].to_vec()).unwrap(),
+            rest[68..68 + length].to_vec(),
+        ));
+        rest = &rest[68 + length..];
+    }
+    frames
+}
+
+fn batch(relay: &Relay, route: Route, query: &str) -> Response {
+    send(
+        relay
+            .get_query(route.id, query)
+            .bearer_auth(token(route.receive)),
+    )
+}
+
+#[test]
+fn batch_read_returns_frames_in_order_and_ack_removes_through_the_token() {
+    let fixture = Fixture::running();
+    let relay = &fixture.relay;
+    let route = ROUTES[0];
+    status(batch(relay, route, "max=32"), 204);
+    for number in 1..=5 {
+        status(
+            relay.submit(route, &id(number), format!("body {number}")),
+            201,
+        );
+    }
+    let all = frames(batch(relay, route, "max=32"));
+    check_eq!(
+        all.iter()
+            .map(|frame| (frame.0.clone(), frame.2.clone()))
+            .collect::<Vec<_>>(),
+        (1..=5)
+            .map(|number| (id(number), format!("body {number}").into_bytes()))
+            .collect::<Vec<_>>()
+    );
+    let two = frames(batch(relay, route, "max=2"));
+    check_eq!(two.len(), 2);
+    check_eq!(two[1].1, all[1].1);
+    let (head_ack, _) = received(relay.receive(route), &id(1), b"body 1");
+    check_eq!(head_ack, all[0].1);
+
+    status(relay.ack(route, &all[2].1), 204);
+    let rest = frames(batch(relay, route, "max=32"));
+    check_eq!(
+        rest.iter().map(|frame| frame.0.clone()).collect::<Vec<_>>(),
+        vec![id(4), id(5)]
+    );
+    status(relay.ack(route, &all[1].1), 404);
+    check_eq!(frames(batch(relay, route, "max=32")).len(), 2);
+    status(relay.ack(route, &rest[1].1), 204);
+    status(batch(relay, route, "max=32"), 204);
+}
+
+#[test]
+fn batch_read_stops_before_one_mebibyte() {
+    let fixture = Fixture::running();
+    let relay = &fixture.relay;
+    let route = ROUTES[0];
+    for number in 0..16 {
+        status(
+            relay.submit(route, &id(number), vec![0x41; MAX_MESSAGE_BYTES]),
+            201,
+        );
+    }
+    let read = frames(batch(relay, route, "max=32"));
+    check_eq!(read.len(), 15);
+    check!(read.iter().map(|frame| frame.2.len() + 68).sum::<usize>() <= MAX_QUEUE_BYTES);
+}
+
+#[test]
+fn batch_read_waits_and_rejects_bad_queries() {
+    let fixture = Fixture::running();
+    let relay = &fixture.relay;
+    let route = ROUTES[0];
+    for query in [
+        "max=0",
+        "max=33",
+        "max=01",
+        "max=+1",
+        "max=",
+        "max=abc",
+        "max=1&wait=0",
+        "max=1&wait=9",
+        "wait=1&max=1",
+        "max=1&max=1",
+        "max=1&",
+    ] {
+        status(batch(relay, route, query), 400);
+    }
+    status(
+        send(
+            relay
+                .get_query(route.id, "max=abc")
+                .bearer_auth(token(route.send)),
+        ),
+        401,
+    );
+    let start = Instant::now();
+    status(batch(relay, route, "max=4&wait=1"), 204);
+    check!(start.elapsed() >= Duration::from_millis(900));
+    let held = raw_get(
+        relay,
+        &format!("/v1/mailboxes/{}?max=4&wait=8", route.id),
+        &token(route.receive),
+    );
+    thread::sleep(Duration::from_millis(500));
+    let start = Instant::now();
+    status(relay.submit(route, &id(1), "late"), 201);
+    let response = raw_response(held);
+    check!(response.starts_with("HTTP/1.1 200"));
+    check!(response.ends_with("late"));
+    check!(start.elapsed() < Duration::from_secs(3));
+}
+
+fn slot_url(relay: &Relay, route: Route, n: &str) -> String {
+    format!("{}/slots/{n}", relay.url(route.id))
+}
+
+fn slot_put(relay: &Relay, route: Route, n: &str, message: &str, body: &[u8]) -> Response {
+    send(
+        relay
+            .client
+            .put(slot_url(relay, route, n))
+            .header(CONTENT_TYPE, "application/octet-stream")
+            .header("message-id", message)
+            .body(body.to_vec())
+            .bearer_auth(token(route.send)),
+    )
+}
+
+fn slot_get(relay: &Relay, route: Route, n: &str) -> Response {
+    send(
+        relay
+            .client
+            .get(slot_url(relay, route, n))
+            .bearer_auth(token(route.receive)),
+    )
+}
+
+fn listing(relay: &Relay, route: Route) -> Value {
+    let response = status(
+        send(
+            relay
+                .client
+                .get(format!("{}/slots", relay.url(route.id)))
+                .bearer_auth(token(route.receive)),
+        ),
+        200,
+    );
+    let content = response
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    check_eq!(content.as_deref(), Some("application/json"));
+    serde_json::from_slice(&response.bytes().unwrap()).unwrap()
+}
+
+#[test]
+fn sixteen_slots_are_separate_and_listed_with_age() {
+    let fixture = Fixture::running();
+    let relay = &fixture.relay;
+    let [route, reverse, _, _] = ROUTES;
+    check_eq!(listing(relay, route), json!({"slots": []}));
+    status(slot_put(relay, route, "15", &id(15), b"last"), 204);
+    status(slot_put(relay, route, "2", &id(2), b"two"), 204);
+    stored(slot_get(relay, route, "15"), &id(15), b"last");
+    stored(slot_get(relay, route, "2"), &id(2), b"two");
+    status(slot_get(relay, route, "0"), 204);
+    status(slot_get(relay, reverse, "2"), 204);
+    check_eq!(listing(relay, reverse), json!({"slots": []}));
+    check_eq!(
+        listing(relay, route),
+        json!({"slots": [{"n": 2, "id": id(2), "age": 0}, {"n": 15, "id": id(15), "age": 0}]})
+    );
+    for n in ["16", "02", "-1", "a", "255", "256", "+1"] {
+        status(slot_put(relay, route, n, &id(1), b"x"), 404);
+        status(slot_get(relay, route, n), 404);
+    }
+    status(
+        send(
+            relay
+                .client
+                .get(format!("{}/slots", relay.url(route.id)))
+                .bearer_auth(token(route.send)),
+        ),
+        401,
+    );
+    status(
+        send(relay.client.get(format!("{}/slots", relay.url(route.id)))),
+        401,
+    );
+    status(relay.receive(route), 204);
+}
+
+#[test]
+fn identical_slot_write_resets_age() {
+    let fixture = Fixture::running();
+    let relay = &fixture.relay;
+    let route = ROUTES[0];
+    status(slot_put(relay, route, "1", &id(1), b"same"), 204);
+    thread::sleep(Duration::from_millis(2100));
+    let age = |value: Value| value["slots"][0]["age"].as_u64().unwrap();
+    check!(age(listing(relay, route)) >= 2);
+    status(slot_put(relay, route, "1", &id(1), b"same"), 204);
+    check!(age(listing(relay, route)) < 2);
+    stored(slot_get(relay, route, "1"), &id(1), b"same");
 }

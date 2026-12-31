@@ -1,0 +1,36 @@
+{
+  "key": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+  "context": {
+    "pair": "11111111111111111111111111111111",
+    "route": "22222222222222222222222222222222",
+    "mid": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+    "direction": "editor-to-app"
+  },
+  "section": {
+    "name": "sessions",
+    "sent_at": 1800000000000,
+    "body": {
+      "items": [
+        {
+          "thread": "0123456789abcdef0123456789abcdef",
+          "title": "Fix Android reply keyboard",
+          "status": "working",
+          "as_of": 1799999999000,
+          "open": [
+            "dddddddddddddddddddddddddddddddd"
+          ]
+        },
+        {
+          "thread": "fedcba9876543210fedcba9876543210",
+          "title": "Known answer ☃",
+          "parent": "0123456789abcdef0123456789abcdef",
+          "status": "idle",
+          "as_of": 1799999999500,
+          "later": 1
+        }
+      ],
+      "cut": 0
+    }
+  },
+  "envelope": "eyJhbGciOiJkaXIiLCJlbmMiOiJBMjU2R0NNIiwidiI6NiwicGFpciI6IjExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExIiwicm91dGUiOiIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMiIsIm1pZCI6ImVlZWVlZWVlZWVlZWVlZWVlZWVlZWVlZWVlZWVlZWVlIiwiZGlyZWN0aW9uIjoiZWRpdG9yLXRvLWFwcCJ9..1u-W1YIFE1w2CF6W.Xf3v_U8NzHi4K82ddXPo_Ns0FLrnC0uCWosLXjsbbRSHBYjzmRlc0-ZhAzfasWlPQJuUgA2KETRP5Dmp2G1wXT7J7Wj2gQEV_1FiynaUHqUMy8kWitEfY1vFHn3clVlfU2wYh825BOJAAzzU1ds2YBS6Y1Xc8AZv3FNw1QQC8nMUa9huOdiWB9_48Yp2Ks7ekJhdVPLHTSCc00jUfqQmwFIaoIaaeYc5H0iWcOZO_us8pDNaWbMsXu_NjmQbe9Wzev7o_fEEJV867RgKjkxCwTSucoVtVsUWSkAQpnw0gPIjeJ_PCEbX7JTWHrLrXN3-_XLwLDTw5JWx23s-d4KCmADcd5Kuk5vb3JZmZG4Cb88ZE_AbvaInQwoKEaLsaDksZq4eW82qhkxjK-fhG70SS6-RwfTKR933L9HsW99Y6_zQS51igJ1Hzkr1yO-Tv2Sz4r5mhBeBq1ws6tT5Xf8lnDc7fPJjbGKkoe8nYrxaR5INJ0MBlQYktsg8Zw7j8jB94OrWd10bo92YhiFrCCelujCwylktyftiO-bxyRUSjwaUIwEOtIuQDPveQU9Ynh9QWiCYGUNNg30LhS2__ICtyiEUe5qojrbS5CbrHj2vVIqXnCm5MuVNbcQvuUJ_rdLf8foAEuhcr83Gt4i0TnZLtoVp4K4pswpGHxRjfad5eZlsNXZk1KPqlCbeRjvBmWPACamt8sntYARUTdP7ve7FiQMFY4dTowzPNjOzvjfjhq6RYI-K-WPrh8mTbDdU0v9l_P1ookuJK6beNHtjUp0jWr_QlDmuSGcDIAZwdlPqcExvBitvADmA2uVkm8a6P9a5V37EMsHOPU-otmbilTmV_ZQ-kSjVGtkFYLq4fhYsZSU53q0-gKCkH6T9sdAsXnVHfxn_H8l9ND7nYQA4iAE1ELJWsovjf6R1mDyJYi6J3XWGhOCK5t13k9y8bQ1wM25YX90zvQACGJD-SZVXzOWo8FFx6lANZRXeTRTcgFAaEfs0v6nPqb-KEFzkuBWnqg1_QHPCaUngjXoOw_rIwGrJ424BBuE86DuY0IzNz7iGWtad9xIS8zFFD-0JRFTY0k72zXLX9eC9BmWTMG6gS5EvKG9TqPmCFt9OoylIGFMGq2FeVnO1i2xqXfxx8eYWRDpkdkIVqhr6o9L954Uk4CmSobwU6a7FFWBGcVoIinmCw1oMQHNiohej1iqp-1yAt4PLdgOYp94xi84psDtZN2141zFyfOyTFLIq-Wfr9Y1SmsrfBS2NPEPJkh6hry71KBn_afVgnuri-9L50i7u5GAllt0kmAleonNqMGjWmJlJ9q7ypOdxEGxlqCDm6cEGAfoixag2Vo5uIrTphHZ2Dezciw.qJvjl1MvMxxXIvQvAUw8sQ"
+}

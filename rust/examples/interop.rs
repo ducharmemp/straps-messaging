@@ -1,10 +1,11 @@
 use serde::Deserialize;
 use std::io::{self, Read};
 use straps_message_client::{
-    Context, Payload, Roster, decode, decode_roster,
+    Chunk, Context, Section, decode_chunk, decode_section,
     document::origin,
-    encode, encode_roster, key_from_hex,
+    encode_chunk, encode_section, key_from_hex, pack,
     pairing::{AppRun, AppSecrets, HttpSlots, SAS_MODULUS, Timing, app_session, decode_code},
+    records,
     test_support::vector::known_answer,
 };
 
@@ -13,15 +14,27 @@ use straps_message_client::{
 struct EncodeRequest {
     key: String,
     context: Context,
-    payload: Payload,
+    chunk: Chunk,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct EncodeRosterRequest {
+struct EncodeSectionRequest {
     key: String,
     context: Context,
-    roster: Roster,
+    section: Section,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PackRequest {
+    records: Vec<serde_json::Value>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecordsRequest {
+    data: String,
 }
 
 #[derive(Deserialize)]
@@ -74,59 +87,73 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             return Ok(());
         }
         (Some("pair-respond"), 4) => return respond(&args[2], &args[3]),
-        (Some("encode" | "decode" | "encode-roster" | "decode-roster"), 2) => (),
+        (
+            Some(
+                "encode-chunk" | "decode-chunk" | "encode-section" | "decode-section" | "pack"
+                | "records",
+            ),
+            2,
+        ) => (),
         _ => {
             return Err(
-                "expected encode, decode, encode-roster, decode-roster, pair-vector or pair-respond ORIGIN CODE"
+                "expected encode-chunk, decode-chunk, encode-section, decode-section, pack, records, pair-vector or pair-respond ORIGIN CODE"
                     .into(),
             );
         }
     }
     let input = request()?;
     match args[1].as_str() {
-        "encode" => {
+        "encode-chunk" => {
             let request: EncodeRequest = serde_json::from_str(&input)?;
             println!(
                 "{}",
-                encode(
+                encode_chunk(
                     &key_from_hex(&request.key)?,
                     &request.context,
-                    &request.payload
+                    &request.chunk
                 )?
             );
         }
-        "decode" => {
+        "decode-chunk" => {
             let request: DecodeRequest = serde_json::from_str(&input)?;
             println!(
                 "{}",
-                serde_json::to_string(&decode(
+                serde_json::to_string(&decode_chunk(
                     &key_from_hex(&request.key)?,
                     &request.context,
                     &request.envelope
                 )?)?
             );
         }
-        "encode-roster" => {
-            let request: EncodeRosterRequest = serde_json::from_str(&input)?;
+        "encode-section" => {
+            let request: EncodeSectionRequest = serde_json::from_str(&input)?;
             println!(
                 "{}",
-                encode_roster(
+                encode_section(
                     &key_from_hex(&request.key)?,
                     &request.context,
-                    &request.roster
+                    &request.section
                 )?
             );
         }
-        "decode-roster" => {
+        "decode-section" => {
             let request: DecodeRequest = serde_json::from_str(&input)?;
             println!(
                 "{}",
-                serde_json::to_string(&decode_roster(
+                serde_json::to_string(&decode_section(
                     &key_from_hex(&request.key)?,
                     &request.context,
                     &request.envelope
                 )?)?
             );
+        }
+        "pack" => {
+            let request: PackRequest = serde_json::from_str(&input)?;
+            println!("{}", serde_json::to_string(&pack(&request.records)?)?);
+        }
+        "records" => {
+            let request: RecordsRequest = serde_json::from_str(&input)?;
+            println!("{}", serde_json::to_string(&records(&request.data)?)?);
         }
         _ => unreachable!(),
     }

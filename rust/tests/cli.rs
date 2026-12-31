@@ -74,6 +74,75 @@ fn process_lock_and_command_contract() {
     let output = retry.wait_with_output().unwrap();
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("retry requires empty stdin"));
+    let run = |args: &[&str], stdin: &[u8]| {
+        let mut child = Command::new(bin)
+            .arg("--state")
+            .arg(&state)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(stdin).unwrap();
+        let output = child.wait_with_output().unwrap();
+        (
+            output.status.code(),
+            String::from_utf8(output.stdout).unwrap(),
+            String::from_utf8(output.stderr).unwrap(),
+        )
+    };
+    for command in ["send-tracked", "send-mirror", "retry-mirror", "latest"] {
+        let (code, stdout, stderr) = run(&[command], b"");
+        assert!(
+            code == Some(1) && stdout.is_empty() && stderr.contains("unknown command"),
+            "{command}"
+        );
+    }
+    for args in [
+        &["reply"][..],
+        &["reply", "x"],
+        &["reply", &"a".repeat(32), "extra"],
+    ] {
+        let (code, stdout, stderr) = run(args, b"");
+        assert!(
+            code == Some(1) && stdout.is_empty() && stderr.contains("reply requires one"),
+            "{args:?}"
+        );
+    }
+    let (code, stdout, _) = run(&["reply", &"a".repeat(32)], b"");
+    assert_eq!(code, Some(0));
+    assert_eq!(stdout, "null\n");
+    let oversize = vec![b' '; 1024 * 1024 + 1];
+    for (name, stdin) in [
+        ("empty array", &b"[]"[..]),
+        ("not JSON", b"[{"),
+        ("not UTF-8", b"[{\"type\":\"note\",\"body\":{\"text\":\"\xff\"}}]"),
+        ("role", b"[{\"type\":\"note.reply\",\"body\":{\"text\":\"x\",\"reply\":\"00000000000000000000000000000001\"}}]"),
+        ("note with thread", b"[{\"type\":\"note\",\"thread\":\"00000000000000000000000000000001\",\"body\":{\"text\":\"x\"}}]"),
+        ("over 1 MiB", &oversize),
+    ] {
+        let (code, stdout, stderr) = run(&["send"], stdin);
+        assert!(
+            code == Some(2) && stdout.is_empty() && !stderr.is_empty(),
+            "{name}: {code:?} {stderr}"
+        );
+    }
+    let (code, stdout, stderr) = run(&["sync"], &oversize);
+    assert!(
+        code == Some(1) && stdout.is_empty() && stderr.contains("stdin exceeds 1 MiB"),
+        "{code:?} {stderr}"
+    );
+    let (code, _, stderr) = run(&["sync"], b"{}");
+    assert!(code == Some(1) && !stderr.is_empty(), "{code:?} {stderr}");
+    let saved: serde_json::Value =
+        serde_json::from_slice(&fs::read(state.join("state.json")).unwrap()).unwrap();
+    assert_eq!(saved["version"], 6);
+    assert_eq!(saved["reservations"], 0);
+    assert_eq!(saved["pending"], serde_json::json!([]));
+    let (code, stdout, stderr) = run(&["retry"], b"");
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(stdout, "{\"status\":\"sent\",\"pending\":0}\n");
     fs::remove_dir_all(temp).unwrap();
 }
 

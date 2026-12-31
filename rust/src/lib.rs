@@ -9,11 +9,17 @@ pub mod test_support;
 
 pub const MAX_WIRE: usize = 65_536;
 pub const MAX_HEADER: usize = 1_024;
-pub const MAX_PAYLOAD: usize = 49_152;
+pub const MAX_PAYLOAD: usize = 40_960;
 pub const MAX_TEXT: usize = 8_192;
+pub const VERSION: u64 = 6;
+pub const SECTION_SIZES: [usize; 4] = [1_024, 4_096, 16_384, 40_960];
+pub const MAX_PARTS: u64 = 16;
+pub const MAX_STREAM: usize = 524_288;
+pub const MAX_TYPE: usize = 64;
+pub const MAX_OPEN: usize = 16;
 pub const MAX_SEQ: u64 = 1 << 20;
 pub const MAX_SENT_AT: u64 = (1 << 53) - 1;
-pub const ROSTER_SIZE: usize = 40_960;
+pub const MAX_INDEX: u64 = (1 << 53) - 1;
 pub const MAX_SESSIONS: usize = 64;
 pub const MAX_TITLE: usize = 256;
 
@@ -47,63 +53,6 @@ struct ContextFields {
     direction: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct Payload {
-    pub text: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub reply_to: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub from: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub thread_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub seq: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub sent_at: Option<u64>,
-}
-
-#[derive(Deserialize)]
-#[serde(remote = "Payload", deny_unknown_fields)]
-struct PayloadFields {
-    text: String,
-    #[serde(default, deserialize_with = "present_string")]
-    reply_to: Option<String>,
-    #[serde(default, deserialize_with = "present_string")]
-    from: Option<String>,
-    #[serde(default, deserialize_with = "present_string")]
-    thread_id: Option<String>,
-    #[serde(default, deserialize_with = "present_u64")]
-    seq: Option<u64>,
-    #[serde(default, deserialize_with = "present_u64")]
-    sent_at: Option<u64>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct Roster {
-    pub sent_at: u64,
-    pub sessions: Vec<RosterSession>,
-}
-
-#[derive(Deserialize)]
-#[serde(remote = "Roster", deny_unknown_fields)]
-struct RosterFields {
-    sent_at: u64,
-    sessions: Vec<RosterSession>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct RosterSession {
-    pub thread_id: String,
-    pub from: String,
-}
-
-#[derive(Deserialize)]
-#[serde(remote = "RosterSession", deny_unknown_fields)]
-struct RosterSessionFields {
-    thread_id: String,
-    from: String,
-}
-
 macro_rules! object_deserialize {
     ($target:ty, $fields:ident) => {
         impl<'de> Deserialize<'de> for $target {
@@ -128,9 +77,6 @@ macro_rules! object_deserialize {
 }
 
 object_deserialize!(Context, ContextFields);
-object_deserialize!(Payload, PayloadFields);
-object_deserialize!(Roster, RosterFields);
-object_deserialize!(RosterSession, RosterSessionFields);
 
 pub fn present_string<'de, D: Deserializer<'de>>(
     de: D,
@@ -188,45 +134,12 @@ impl Context {
     }
 }
 
-pub fn valid_from(value: &str) -> bool {
-    !value.is_empty() && value.len() <= MAX_TEXT && !value.bytes().any(|b| b.is_ascii_control())
-}
-
-impl Payload {
-    fn version(&self) -> u64 {
-        if self.seq.is_some() || self.sent_at.is_some() {
-            4
-        } else if self.thread_id.is_some() {
-            3
-        } else if self.from.is_some() {
-            2
-        } else {
-            1
-        }
-    }
-    pub fn validate(&self) -> Result<()> {
-        if self.text.len() <= MAX_TEXT
-            && self.reply_to.as_deref().is_none_or(id)
-            && self.from.as_deref().is_none_or(valid_from)
-            && self.thread_id.as_deref().is_none_or(id)
-            && self.seq.is_none_or(|seq| (1..=MAX_SEQ).contains(&seq))
-            && self.sent_at.is_none_or(|sent_at| sent_at <= MAX_SENT_AT)
-            && self.seq.is_some() == self.sent_at.is_some()
-            && self.seq.is_some() == (self.thread_id.is_some() && self.from.is_none())
-        {
-            Ok(())
-        } else {
-            Err(Error)
-        }
-    }
-}
-
 impl Header {
-    fn new(context: &Context, v: u64) -> Self {
+    fn new(context: &Context) -> Self {
         Self {
             alg: "dir".into(),
             enc: "A256GCM".into(),
-            v,
+            v: VERSION,
             pair: context.pair.clone(),
             route: context.route.clone(),
             mid: context.mid.clone(),
@@ -237,9 +150,7 @@ impl Header {
     fn validate(&self, context: &Context) -> Result<()> {
         if self.alg == "dir"
             && self.enc == "A256GCM"
-            && (self.v == 1
-                || (matches!(self.v, 2 | 3 | 5) && context.direction == "editor-to-app")
-                || (self.v == 4 && context.direction == "app-to-editor"))
+            && self.v == VERSION
             && self.pair == context.pair
             && self.route == context.route
             && self.mid == context.mid
@@ -271,7 +182,7 @@ fn segment(value: &str) -> Result<Vec<u8>> {
     Ok(decoded)
 }
 
-fn inspect(envelope: &str, context: &Context) -> Result<u64> {
+fn inspect(envelope: &str, context: &Context) -> Result<()> {
     context.validate()?;
     if envelope.len() > MAX_WIRE {
         return Err(Error);
@@ -289,22 +200,15 @@ fn inspect(envelope: &str, context: &Context) -> Result<u64> {
         return Err(Error);
     }
     let header: Header = serde_json::from_slice(&header).map_err(|_| Error)?;
-    header.validate(context)?;
-    Ok(header.v)
+    header.validate(context)
 }
 
-pub fn encode(key: &[u8; 32], context: &Context, payload: &Payload) -> Result<String> {
+fn seal(key: &[u8; 32], context: &Context, bytes: &[u8]) -> Result<String> {
     context.validate()?;
-    payload.validate()?;
-    let bytes = serde_json::to_vec(payload).map_err(|_| Error)?;
-    seal(key, context, &bytes, payload.version())
-}
-
-fn seal(key: &[u8; 32], context: &Context, bytes: &[u8], version: u64) -> Result<String> {
     if bytes.len() > MAX_PAYLOAD {
         return Err(Error);
     }
-    let header = Header::new(context, version);
+    let header = Header::new(context);
     header.validate(context)?;
     let header = serde_json::to_vec(&header).map_err(|_| Error)?;
     let header = JweHeader::from_bytes(&header).map_err(|_| Error)?;
@@ -314,41 +218,123 @@ fn seal(key: &[u8; 32], context: &Context, bytes: &[u8], version: u64) -> Result
     Ok(envelope)
 }
 
-fn open(key: &[u8; 32], context: &Context, envelope: &str) -> Result<(u64, Vec<u8>)> {
-    let version = inspect(envelope, context)?;
+fn open(key: &[u8; 32], context: &Context, envelope: &str) -> Result<Vec<u8>> {
+    inspect(envelope, context)?;
     let decrypter = Dir.decrypter_from_bytes(key).map_err(|_| Error)?;
     let (bytes, _) = jwe::deserialize_compact(envelope, &decrypter).map_err(|_| Error)?;
     if bytes.len() > MAX_PAYLOAD {
         return Err(Error);
     }
-    Ok((version, bytes))
-}
-
-pub fn decode(key: &[u8; 32], context: &Context, envelope: &str) -> Result<Payload> {
-    let (version, bytes) = open(key, context, envelope)?;
-    let payload: Payload = serde_json::from_slice(&bytes).map_err(|_| Error)?;
-    if payload.version() != version {
-        return Err(Error);
-    }
-    payload.validate()?;
-    Ok(payload)
+    Ok(bytes)
 }
 
 pub fn valid_title(value: &str) -> bool {
     !value.is_empty() && value.len() <= MAX_TITLE && !value.bytes().any(|b| b.is_ascii_control())
 }
 
-impl Roster {
+pub fn valid_type(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= MAX_TYPE
+        && value.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
+        })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Chunk {
+    pub seq: u64,
+    pub sent_at: u64,
+    pub stream: String,
+    pub part: u64,
+    pub total: u64,
+    pub data: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ChunkWire {
+    k: String,
+    seq: u64,
+    sent_at: u64,
+    stream: String,
+    part: u64,
+    total: u64,
+    data: String,
+}
+
+impl Chunk {
     pub fn validate(&self) -> Result<()> {
-        let mut seen = std::collections::HashSet::new();
-        if self.sent_at <= MAX_SENT_AT
-            && self.sessions.len() <= MAX_SESSIONS
-            && self.sessions.iter().all(|session| {
-                id(&session.thread_id)
-                    && valid_title(&session.from)
-                    && seen.insert(&session.thread_id)
-            })
+        if (1..=MAX_SEQ).contains(&self.seq)
+            && self.sent_at <= MAX_SENT_AT
+            && id(&self.stream)
+            && (1..=MAX_PARTS).contains(&self.total)
+            && (1..=self.total).contains(&self.part)
+            && self.data.len() <= MAX_STREAM
         {
+            Ok(())
+        } else {
+            Err(Error)
+        }
+    }
+
+    fn wire(&self) -> ChunkWire {
+        ChunkWire {
+            k: "chunk".into(),
+            seq: self.seq,
+            sent_at: self.sent_at,
+            stream: self.stream.clone(),
+            part: self.part,
+            total: self.total,
+            data: self.data.clone(),
+        }
+    }
+}
+
+pub fn encode_chunk(key: &[u8; 32], context: &Context, chunk: &Chunk) -> Result<String> {
+    chunk.validate()?;
+    let bytes = serde_json::to_vec(&chunk.wire()).map_err(|_| Error)?;
+    seal(key, context, &bytes)
+}
+
+pub fn decode_chunk(key: &[u8; 32], context: &Context, envelope: &str) -> Result<Chunk> {
+    let bytes = open(key, context, envelope)?;
+    let wire: ChunkWire = serde_json::from_slice(&bytes).map_err(|_| Error)?;
+    if wire.k != "chunk" {
+        return Err(Error);
+    }
+    let chunk = Chunk {
+        seq: wire.seq,
+        sent_at: wire.sent_at,
+        stream: wire.stream,
+        part: wire.part,
+        total: wire.total,
+        data: wire.data,
+    };
+    chunk.validate()?;
+    Ok(chunk)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Section {
+    pub name: String,
+    pub sent_at: u64,
+    pub body: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SectionWire {
+    k: String,
+    name: String,
+    sent_at: u64,
+    body: serde_json::Map<String, serde_json::Value>,
+}
+
+impl Section {
+    pub fn validate(&self) -> Result<()> {
+        if valid_type(&self.name) && self.sent_at <= MAX_SENT_AT {
             Ok(())
         } else {
             Err(Error)
@@ -356,27 +342,258 @@ impl Roster {
     }
 }
 
-pub fn encode_roster(key: &[u8; 32], context: &Context, roster: &Roster) -> Result<String> {
-    context.validate()?;
-    roster.validate()?;
-    let mut bytes = serde_json::to_vec(roster).map_err(|_| Error)?;
-    if bytes.len() > ROSTER_SIZE {
-        return Err(Error);
-    }
-    bytes.resize(ROSTER_SIZE, b' ');
-    seal(key, context, &bytes, 5)
+pub fn section_size(length: usize) -> Result<usize> {
+    SECTION_SIZES
+        .into_iter()
+        .find(|size| length <= *size)
+        .ok_or(Error)
 }
 
-pub fn decode_roster(key: &[u8; 32], context: &Context, envelope: &str) -> Result<Roster> {
-    let (version, bytes) = open(key, context, envelope)?;
-    if version != 5 || bytes.len() != ROSTER_SIZE {
+fn section_bytes(section: &Section) -> Result<Vec<u8>> {
+    section.validate()?;
+    serde_json::to_vec(&SectionWire {
+        k: "section".into(),
+        name: section.name.clone(),
+        sent_at: section.sent_at,
+        body: section.body.clone(),
+    })
+    .map_err(|_| Error)
+}
+
+pub fn section_len(section: &Section) -> Result<usize> {
+    section_bytes(section).map(|bytes| bytes.len())
+}
+
+pub fn encode_section(key: &[u8; 32], context: &Context, section: &Section) -> Result<String> {
+    if context.direction != "editor-to-app" {
+        return Err(Error);
+    }
+    let mut bytes = section_bytes(section)?;
+    bytes.resize(section_size(bytes.len())?, b' ');
+    seal(key, context, &bytes)
+}
+
+pub fn decode_section(key: &[u8; 32], context: &Context, envelope: &str) -> Result<Section> {
+    if context.direction != "editor-to-app" {
+        return Err(Error);
+    }
+    let bytes = open(key, context, envelope)?;
+    if !SECTION_SIZES.contains(&bytes.len()) {
         return Err(Error);
     }
     let end = bytes.iter().rposition(|&b| b != b' ').ok_or(Error)?;
     if bytes[0] != b'{' || bytes[end] != b'}' {
         return Err(Error);
     }
-    let roster: Roster = serde_json::from_slice(&bytes[..=end]).map_err(|_| Error)?;
-    roster.validate()?;
-    Ok(roster)
+    let wire: SectionWire = serde_json::from_slice(&bytes[..=end]).map_err(|_| Error)?;
+    if wire.k != "section" {
+        return Err(Error);
+    }
+    let section = Section {
+        name: wire.name,
+        sent_at: wire.sent_at,
+        body: wire.body,
+    };
+    section.validate()?;
+    Ok(section)
+}
+
+type Object = serde_json::Map<String, serde_json::Value>;
+
+fn members(object: &Object, required: &[&str], optional: &[&str]) -> bool {
+    required.iter().all(|name| object.contains_key(*name))
+        && object
+            .keys()
+            .all(|name| required.contains(&name.as_str()) || optional.contains(&name.as_str()))
+}
+
+fn text<'a>(object: &'a Object, name: &str) -> Option<&'a str> {
+    object.get(name).and_then(serde_json::Value::as_str)
+}
+
+fn hex(object: &Object, name: &str) -> bool {
+    text(object, name).is_some_and(id)
+}
+
+fn strict(kind: &str, record: &Object, body: &Object) -> bool {
+    if !members(record, &["type", "id", "thread", "at", "body"], &[]) {
+        return false;
+    }
+    match kind {
+        "session.prompt" => {
+            let choices = body.get("choices").and_then(serde_json::Value::as_array);
+            let free = body.get("free").and_then(serde_json::Value::as_bool);
+            members(body, &["request", "kind", "text", "choices", "free"], &[])
+                && hex(body, "request")
+                && matches!(text(body, "kind"), Some("permission" | "question"))
+                && text(body, "text").is_some_and(|value| {
+                    value
+                        .chars()
+                        .any(|c| !matches!(c, ' ' | '\t' | '\n' | '\r'))
+                })
+                && choices.is_some_and(|choices| choices.iter().all(serde_json::Value::is_string))
+                && (free == Some(true)
+                    || (free == Some(false) && choices.is_some_and(|choices| !choices.is_empty())))
+        }
+        "session.closed" => {
+            members(body, &["request", "text"], &[])
+                && hex(body, "request")
+                && text(body, "text").is_some()
+        }
+        _ => {
+            let index = body.get("index").and_then(serde_json::Value::as_u64);
+            let answer = text(body, "text");
+            hex(body, "request")
+                && ((members(body, &["request", "index"], &[])
+                    && index.is_some_and(|index| (1..=MAX_INDEX).contains(&index)))
+                    || (members(body, &["request", "text"], &[])
+                        && answer.is_some_and(|value| value.len() <= MAX_TEXT)))
+        }
+    }
+}
+
+pub fn valid_record(value: &serde_json::Value) -> bool {
+    let Some(record) = value.as_object() else {
+        return false;
+    };
+    let Some(kind) = text(record, "type").filter(|kind| valid_type(kind)) else {
+        return false;
+    };
+    let Some(body) = record.get("body").and_then(serde_json::Value::as_object) else {
+        return false;
+    };
+    let thread = match record.get("thread") {
+        Some(value) => value.as_str().is_some_and(id),
+        None => !kind.starts_with("session."),
+    };
+    hex(record, "id")
+        && thread
+        && record
+            .get("at")
+            .and_then(serde_json::Value::as_u64)
+            .is_some_and(|at| at <= MAX_SENT_AT)
+        && (!matches!(kind, "session.prompt" | "session.closed" | "session.answer")
+            || strict(kind, record, body))
+}
+
+fn bounded(body: &Object) -> bool {
+    text(body, "text").is_some_and(|value| value.len() <= MAX_TEXT)
+}
+
+fn optional(body: &Object, name: &str, valid: impl Fn(&str) -> bool) -> bool {
+    body.get(name)
+        .is_none_or(|value| value.as_str().is_some_and(&valid))
+}
+
+pub fn valid_body(value: &serde_json::Value) -> bool {
+    if !valid_record(value) {
+        return false;
+    }
+    let Some(body) = value.get("body").and_then(serde_json::Value::as_object) else {
+        return false;
+    };
+    let thread = value.get("thread").and_then(serde_json::Value::as_str);
+    match value.get("type").and_then(serde_json::Value::as_str) {
+        Some("session.info") => {
+            text(body, "title").is_some_and(valid_title)
+                && optional(body, "parent", |parent| {
+                    id(parent) && Some(parent) != thread
+                })
+        }
+        Some("session.message") => {
+            matches!(text(body, "role"), Some("user" | "assistant" | "agent"))
+                && text(body, "text").is_some()
+        }
+        Some("note") => {
+            text(body, "text").is_some()
+                && optional(body, "title", valid_title)
+                && optional(body, "reply", id)
+        }
+        Some("session.send") => bounded(body) && optional(body, "reply", id),
+        Some("note.reply") => bounded(body) && hex(body, "reply"),
+        _ => true,
+    }
+}
+
+pub fn records(data: &str) -> Result<Vec<serde_json::Value>> {
+    if data.len() > MAX_STREAM {
+        return Err(Error);
+    }
+    let values: Vec<serde_json::Value> = serde_json::from_str(data).map_err(|_| Error)?;
+    Ok(values.into_iter().filter(valid_record).collect())
+}
+
+fn escaped(character: char) -> usize {
+    match character {
+        '"' | '\\' | '\n' | '\r' | '\t' | '\u{8}' | '\u{c}' => 2,
+        character if (character as u32) < 0x20 => 6,
+        character => character.len_utf8(),
+    }
+}
+
+fn escaped_len(value: &str) -> usize {
+    value.chars().map(escaped).sum()
+}
+
+pub fn data_budget() -> usize {
+    let empty = Chunk {
+        seq: MAX_SEQ,
+        sent_at: MAX_SENT_AT,
+        stream: "0".repeat(32),
+        part: MAX_PARTS,
+        total: MAX_PARTS,
+        data: String::new(),
+    };
+    MAX_PAYLOAD - serde_json::to_vec(&empty.wire()).map_or(MAX_PAYLOAD, |bytes| bytes.len())
+}
+
+pub fn pack(records: &[serde_json::Value]) -> Result<Vec<Vec<String>>> {
+    let budget = data_budget();
+    let mut streams = Vec::new();
+    let mut current: Vec<String> = Vec::new();
+    let mut size = 2;
+    let flush = |current: &mut Vec<String>, streams: &mut Vec<Vec<String>>| {
+        if !current.is_empty() {
+            streams.push(vec![format!("[{}]", current.join(","))]);
+            current.clear();
+        }
+    };
+    for record in records {
+        if !valid_record(record) {
+            return Err(Error);
+        }
+        let json = serde_json::to_string(record).map_err(|_| Error)?;
+        let cost = escaped_len(&json);
+        if cost + 2 > budget {
+            flush(&mut current, &mut streams);
+            size = 2;
+            let whole = format!("[{json}]");
+            if whole.len() > MAX_STREAM {
+                return Err(Error);
+            }
+            let mut parts = vec![String::new()];
+            let mut used = 0;
+            for character in whole.chars() {
+                if used + escaped(character) > budget {
+                    parts.push(String::new());
+                    used = 0;
+                }
+                used += escaped(character);
+                parts.last_mut().ok_or(Error)?.push(character);
+            }
+            if parts.len() as u64 > MAX_PARTS {
+                return Err(Error);
+            }
+            streams.push(parts);
+            continue;
+        }
+        if size + cost + usize::from(!current.is_empty()) > budget {
+            flush(&mut current, &mut streams);
+            size = 2;
+        }
+        size += cost + usize::from(!current.is_empty());
+        current.push(json);
+    }
+    flush(&mut current, &mut streams);
+    Ok(streams)
 }

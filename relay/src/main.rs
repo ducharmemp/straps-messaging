@@ -41,6 +41,7 @@ const MAX_REQUESTS: usize = 32;
 const MAX_PAIRING_REQUESTS: usize = 8;
 const MAX_CONNECTIONS: usize = 128;
 const MAX_WAIT_SECONDS: u8 = 8;
+const MAX_BATCH: u8 = 32;
 const MAX_WAITERS: usize = 64;
 const MAX_ROUTE_WAITERS: usize = 8;
 const MESSAGE_ID: &str = "message-id";
@@ -104,11 +105,15 @@ impl App {
         Ok(outcome)
     }
 
-    async fn peek_or_empty(&self, route: &str) -> Result<Outcome, StatusCode> {
+    async fn peek_or_empty(
+        &self,
+        route: &str,
+        operation: Operation<'_>,
+    ) -> Result<Outcome, StatusCode> {
         let Ok(_permit) = self.requests.try_acquire() else {
             return Ok(Outcome::Empty);
         };
-        apply(self, route, Operation::Peek).await
+        apply(self, route, operation).await
     }
 }
 
@@ -176,9 +181,10 @@ async fn run() -> Result<(), String> {
     tokio::spawn(prune(app.clone()));
     let router = Router::new()
         .route("/v1/mailboxes/{route}", get(peek).delete(ack))
+        .route("/v1/mailboxes/{route}/slots", get(list_slots))
         .route(
-            "/v1/mailboxes/{route}/latest",
-            put_route(put_latest).get(get_latest),
+            "/v1/mailboxes/{route}/slots/{n}",
+            put_route(put_slot).get(get_slot),
         )
         .route("/v1/mailboxes/{route}/{id}", post(put));
     let router = if app.pairing.is_some() {
@@ -436,11 +442,19 @@ async fn envelope(request: Request) -> Result<Bytes, StatusCode> {
     Ok(payload)
 }
 
-async fn put_latest(
+fn mailbox_slot(n: &str) -> Result<u8, StatusCode> {
+    n.parse()
+        .ok()
+        .filter(|slot: &u8| *slot < store::SLOTS && slot.to_string() == n)
+        .ok_or(StatusCode::NOT_FOUND)
+}
+
+async fn put_slot(
     State(app): State<App>,
-    Path(route): Path<String>,
+    Path((route, n)): Path<(String, String)>,
     request: Request,
 ) -> Result<StatusCode, StatusCode> {
+    let n = mailbox_slot(&n)?;
     if !authorized(&app, &route, request.headers(), true) {
         return Err(StatusCode::UNAUTHORIZED);
     }
@@ -453,13 +467,13 @@ async fn put_latest(
     let payload = envelope(request).await?;
     let now = now_ms().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
     app.store
-        .put_latest(&route, &id, &payload, now)
+        .put_slot(&route, n, &id, &payload, now)
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn get_latest(
+async fn list_slots(
     State(app): State<App>,
     Path(route): Path<String>,
     headers: HeaderMap,
@@ -472,7 +486,42 @@ async fn get_latest(
         .try_acquire()
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     let now = now_ms().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-    match app.store.get_latest(&route, now).await {
+    let entries = app
+        .store
+        .list_slots(&route, now)
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let slots: Vec<String> = entries
+        .iter()
+        .map(|entry| {
+            format!(
+                r#"{{"n":{},"id":"{}","age":{}}}"#,
+                entry.n, entry.id, entry.age
+            )
+        })
+        .collect();
+    Ok((
+        [(header::CONTENT_TYPE, "application/json")],
+        format!(r#"{{"slots":[{}]}}"#, slots.join(",")),
+    )
+        .into_response())
+}
+
+async fn get_slot(
+    State(app): State<App>,
+    Path((route, n)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Result<Response, StatusCode> {
+    let n = mailbox_slot(&n)?;
+    if !authorized(&app, &route, &headers, false) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let _permit = app
+        .requests
+        .try_acquire()
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let now = now_ms().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    match app.store.get_slot(&route, n, now).await {
         Ok(Some((id, payload))) => Ok((
             [
                 (
@@ -489,14 +538,29 @@ async fn get_latest(
     }
 }
 
-fn wait_seconds(query: Option<&str>) -> Result<Option<u8>, StatusCode> {
+fn read_query(query: Option<&str>) -> Result<(Option<u8>, Option<u8>), StatusCode> {
     let Some(query) = query else {
-        return Ok(None);
+        return Ok((None, None));
     };
+    let Some(rest) = query.strip_prefix("max=") else {
+        return Ok((None, Some(wait_seconds(query)?)));
+    };
+    let (max, wait) = match rest.split_once('&') {
+        Some((max, wait)) => (max, Some(wait_seconds(wait)?)),
+        None => (rest, None),
+    };
+    let max = max
+        .parse()
+        .ok()
+        .filter(|count: &u8| (1..=MAX_BATCH).contains(count) && count.to_string() == max)
+        .ok_or(StatusCode::BAD_REQUEST)?;
+    Ok((Some(max), wait))
+}
+
+fn wait_seconds(query: &str) -> Result<u8, StatusCode> {
     match query.strip_prefix("wait=").map(str::as_bytes) {
         Some([digit @ b'1'..=b'9']) => Some(digit - b'0')
             .filter(|seconds| *seconds <= MAX_WAIT_SECONDS)
-            .map(Some)
             .ok_or(StatusCode::BAD_REQUEST),
         _ => Err(StatusCode::BAD_REQUEST),
     }
@@ -511,12 +575,14 @@ async fn peek(
     if !authorized(&app, &route, &headers, false) {
         return Err(StatusCode::UNAUTHORIZED);
     }
-    let Some(wait) = wait_seconds(query.as_deref())? else {
+    let (max, wait) = read_query(query.as_deref())?;
+    let operation = || max.map_or(Operation::Peek, Operation::PeekMany);
+    let Some(wait) = wait else {
         let _permit = app
             .requests
             .try_acquire()
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-        return peek_response(apply(&app, &route, Operation::Peek).await?);
+        return peek_response(apply(&app, &route, operation()).await?);
     };
     let deadline = time::Instant::now() + Duration::from_secs(wait.into());
     let waiters = app.waiters_for(&route);
@@ -531,7 +597,7 @@ async fn peek(
     let notified = waiters.notify.notified();
     tokio::pin!(notified);
     notified.as_mut().enable();
-    let outcome = app.peek_or_empty(&route).await?;
+    let outcome = app.peek_or_empty(&route, operation()).await?;
     if outcome != Outcome::Empty || time::Instant::now() >= deadline {
         return peek_response(outcome);
     }
@@ -539,7 +605,7 @@ async fn peek(
         _ = &mut notified => {}
         _ = time::sleep_until(deadline) => {}
     }
-    peek_response(app.peek_or_empty(&route).await?)
+    peek_response(app.peek_or_empty(&route, operation()).await?)
 }
 
 fn octet_stream(headers: &HeaderMap) -> Result<(), StatusCode> {
@@ -580,6 +646,22 @@ fn peek_response(outcome: Outcome) -> Result<Response, StatusCode> {
             Bytes::from(payload),
         )
             .into_response()),
+        Outcome::Messages(frames) => {
+            let mut body = Vec::new();
+            for frame in frames {
+                let length = u32::try_from(frame.payload.len())
+                    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+                body.extend_from_slice(frame.id.as_bytes());
+                body.extend_from_slice(frame.token.as_bytes());
+                body.extend_from_slice(&length.to_be_bytes());
+                body.extend_from_slice(&frame.payload);
+            }
+            Ok((
+                [(header::CONTENT_TYPE, "application/octet-stream")],
+                Bytes::from(body),
+            )
+                .into_response())
+        }
         _ => Err(StatusCode::SERVICE_UNAVAILABLE),
     }
 }

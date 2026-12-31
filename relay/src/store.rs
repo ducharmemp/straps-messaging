@@ -7,9 +7,10 @@ const BACKEND_TIMEOUT: Duration = Duration::from_secs(2);
 const TTL_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 const REGISTRY_KEY: &str = "straps-relay:v1:registry";
 const QUEUE_PREFIX: &str = "straps-relay:v1:queue:";
-const LATEST_PREFIX: &str = "straps-relay:v1:latest:";
+const SLOT_PREFIX: &str = "straps-relay:v1:slot:";
+pub(crate) const SLOTS: u8 = 16;
 const STAMP_LEN: usize = 20;
-const LATEST_HEADER: usize = STAMP_LEN + 32;
+const SLOT_HEADER: usize = STAMP_LEN + 32;
 const QUEUE_SCRIPT: &str = include_str!("queue.lua");
 const REGISTER_SCRIPT: &str = r#"
 local key = KEYS[1]
@@ -119,8 +120,23 @@ pub enum Operation<'a> {
         payload: &'a [u8],
     },
     Peek,
+    PeekMany(u8),
     Ack(&'a str),
     Prune,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Frame {
+    pub id: String,
+    pub token: String,
+    pub payload: Vec<u8>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct SlotEntry {
+    pub n: u8,
+    pub id: String,
+    pub age: u64,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -135,6 +151,7 @@ pub enum Outcome {
         token: String,
         payload: Vec<u8>,
     },
+    Messages(Vec<Frame>),
     Acknowledged,
     Missing,
     Pruned,
@@ -232,6 +249,9 @@ impl Store {
             Operation::Peek => {
                 command.arg("peek").arg(now);
             }
+            Operation::PeekMany(limit) => {
+                command.arg("peek_many").arg(now).arg(limit);
+            }
             Operation::Ack(token) => {
                 command.arg("ack").arg(now).arg(token);
             }
@@ -243,9 +263,10 @@ impl Store {
         decode(reply)
     }
 
-    pub async fn put_latest(
+    pub async fn put_slot(
         &self,
         route: &str,
+        n: u8,
         id: &str,
         payload: &[u8],
         now_ms: u64,
@@ -257,24 +278,59 @@ impl Store {
         value.extend_from_slice(payload);
         let mut command = redis::cmd("SET");
         command
-            .arg(format!("{LATEST_PREFIX}{route}"))
+            .arg(slot_key(route, n))
             .arg(value)
             .arg("PX")
             .arg(TTL_MS);
         self.query::<()>(&command).await
     }
 
-    pub async fn get_latest(
+    pub async fn get_slot(
         &self,
         route: &str,
+        n: u8,
         now_ms: u64,
     ) -> Result<Option<(String, Vec<u8>)>, RedisError> {
         let mut command = redis::cmd("GET");
-        command.arg(format!("{LATEST_PREFIX}{route}"));
+        command.arg(slot_key(route, n));
         let Some(value) = self.query::<Option<Vec<u8>>>(&command).await? else {
             return Ok(None);
         };
-        decode_latest(value, now_ms)
+        decode_slot(value, now_ms)
+    }
+
+    pub async fn list_slots(&self, route: &str, now_ms: u64) -> Result<Vec<SlotEntry>, RedisError> {
+        let mut pipeline = redis::pipe();
+        for n in 0..SLOTS {
+            pipeline
+                .cmd("GETRANGE")
+                .arg(slot_key(route, n))
+                .arg(0)
+                .arg(SLOT_HEADER - 1);
+        }
+        let mut connection = self.connection.clone();
+        let heads: Vec<Vec<u8>> = timeout(BACKEND_TIMEOUT, pipeline.query_async(&mut connection))
+            .await
+            .map_err(|_| backend_timeout())??;
+        if heads.len() != usize::from(SLOTS) {
+            return Err(invalid_reply());
+        }
+        let mut entries = Vec::new();
+        for (n, head) in (0..SLOTS).zip(heads) {
+            if head.is_empty() {
+                continue;
+            }
+            let (deadline, id) = slot_head(&head)?;
+            if deadline > now_ms {
+                let written = deadline.checked_sub(TTL_MS).ok_or_else(invalid_reply)?;
+                entries.push(SlotEntry {
+                    n,
+                    id,
+                    age: now_ms.saturating_sub(written) / 1000,
+                });
+            }
+        }
+        Ok(entries)
     }
 
     async fn query<T: FromRedisValue>(&self, command: &redis::Cmd) -> Result<T, RedisError> {
@@ -289,6 +345,10 @@ fn eval(script: &str, key: &str) -> redis::Cmd {
     let mut command = redis::cmd("EVAL");
     command.arg(script).arg(1).arg(key);
     command
+}
+
+fn slot_key(route: &str, n: u8) -> String {
+    format!("{SLOT_PREFIX}{route}:{n}")
 }
 
 fn decode(reply: Vec<Vec<u8>>) -> Result<Outcome, RedisError> {
@@ -307,6 +367,21 @@ fn decode(reply: Vec<Vec<u8>>) -> Result<Outcome, RedisError> {
                 .map_err(|_| invalid_reply())?,
             payload: parts.next().ok_or_else(invalid_reply)?,
         },
+        b"messages" => {
+            let mut frames = Vec::new();
+            while let Some(id) = parts.next() {
+                frames.push(Frame {
+                    id: String::from_utf8(id).map_err(|_| invalid_reply())?,
+                    token: String::from_utf8(parts.next().ok_or_else(invalid_reply)?)
+                        .map_err(|_| invalid_reply())?,
+                    payload: parts.next().ok_or_else(invalid_reply)?,
+                });
+            }
+            if frames.is_empty() {
+                return Err(invalid_reply());
+            }
+            Outcome::Messages(frames)
+        }
         b"acknowledged" => Outcome::Acknowledged,
         b"missing" => Outcome::Missing,
         b"pruned" => Outcome::Pruned,
@@ -318,15 +393,12 @@ fn decode(reply: Vec<Vec<u8>>) -> Result<Outcome, RedisError> {
     Ok(outcome)
 }
 
-pub(crate) fn decode_latest(
-    mut value: Vec<u8>,
-    now_ms: u64,
-) -> Result<Option<(String, Vec<u8>)>, RedisError> {
-    if value.len() <= LATEST_HEADER || value.len() - LATEST_HEADER > crate::MAX_ENVELOPE {
+fn slot_head(value: &[u8]) -> Result<(u64, String), RedisError> {
+    if value.len() < SLOT_HEADER {
         return Err(invalid_reply());
     }
     let stamp = std::str::from_utf8(&value[..STAMP_LEN]).map_err(|_| invalid_reply())?;
-    let id = std::str::from_utf8(&value[STAMP_LEN..LATEST_HEADER]).map_err(|_| invalid_reply())?;
+    let id = std::str::from_utf8(&value[STAMP_LEN..SLOT_HEADER]).map_err(|_| invalid_reply())?;
     if !stamp.bytes().all(|byte| byte.is_ascii_digit())
         || !id
             .bytes()
@@ -334,12 +406,21 @@ pub(crate) fn decode_latest(
     {
         return Err(invalid_reply());
     }
-    let deadline: u64 = stamp.parse().map_err(|_| invalid_reply())?;
+    Ok((stamp.parse().map_err(|_| invalid_reply())?, id.to_owned()))
+}
+
+pub(crate) fn decode_slot(
+    mut value: Vec<u8>,
+    now_ms: u64,
+) -> Result<Option<(String, Vec<u8>)>, RedisError> {
+    if value.len() <= SLOT_HEADER || value.len() - SLOT_HEADER > crate::MAX_ENVELOPE {
+        return Err(invalid_reply());
+    }
+    let (deadline, id) = slot_head(&value)?;
     if deadline <= now_ms {
         return Ok(None);
     }
-    let id = id.to_owned();
-    Ok(Some((id, value.split_off(LATEST_HEADER))))
+    Ok(Some((id, value.split_off(SLOT_HEADER))))
 }
 
 fn invalid_reply() -> RedisError {

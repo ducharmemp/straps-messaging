@@ -67,9 +67,7 @@ vim.fn.mkdir(bin, 'p')
 vim.uv.fs_symlink(helper, bin .. '/fake-message-client')
 vim.env.PATH = bin .. ':' .. vim.env.PATH
 messenger.setup({ helper = 'fake-message-client', state = state })
-choice = 'Retry'
 done('MessengerRetry')
-choice = 'Cancel'
 check(#calls() == 1 and calls()[1].argv[3] == 'retry', 'bare helper name resolved through PATH')
 vim.fn.delete(state .. '/calls')
 vim.fn.delete(bin, 'rf')
@@ -85,20 +83,25 @@ choice = 'Send'
 done('MessengerSend')
 local call = calls()[1]
 check(vim.deep_equal(call.argv, { '--state', state, 'send' }), 'fixed argv')
-check(vim.json.decode(call.stdin).text == 'full first\nfull second', 'composer text sent')
-vim.cmd('MessengerReply manual-id')
+check(vim.deep_equal(vim.json.decode(call.stdin), { { type = 'note', body = { text = 'full first\nfull second' } } }),
+  'the draft is sent as one note record, without an id, a time or a thread')
+check(notifications[#notifications] == 'straps-messenger: Message sent' and levels[#notifications] == vim.log.levels.INFO,
+  'a sent receipt reports the message as sent')
+local reply_target = ('%032x'):format(4097)
+vim.cmd('MessengerReply ' .. reply_target)
 vim.api.nvim_buf_set_lines(0, 0, -1, false, { 'manual reply' })
 done('MessengerSend')
-check(vim.json.decode(calls()[2].stdin).reply_to == 'manual-id', 'manual reply id')
+check(vim.deep_equal(vim.json.decode(calls()[2].stdin), { { type = 'note', body = { text = 'manual reply', reply = reply_target } } }),
+  'a reply draft sends a note whose body names the reply target')
 vim.api.nvim_win_set_buf(0, draft)
 done('2,2MessengerSend')
-check(vim.json.decode(calls()[3].stdin).text == 'full second', 'selected lines')
-choice = 'Cancel'
-vim.cmd('MessengerRetry')
-check(#calls() == 3, 'retry cancellation')
-choice = 'Retry'
+check(vim.json.decode(calls()[3].stdin)[1].body.text == 'full second', 'selected lines')
+prompt, choice = nil, 'Cancel'
 done('MessengerRetry')
+check(prompt == nil, 'MessengerRetry asks for no confirmation')
 check(calls()[4].stdin == '' and calls()[4].argv[3] == 'retry', 'retry empty stdin')
+check(notifications[#notifications] == 'straps-messenger: Retry finished', 'a finished retry is reported')
+choice = 'Send'
 local function received(command, after_start)
   local before = vim.api.nvim_get_current_buf()
   vim.cmd(command)
@@ -121,7 +124,7 @@ local function id(number) return ('%032x'):format(number) end
 local fake_header = '{"id":"' .. id(2) .. '"}'
 for _, command in ipairs({ 'MessengerReceive', 'MessengerInbox' }) do
   local lines, prefixes, wrapped = received(command)
-  check(vim.deep_equal(vim.json.decode(lines[1]), { id = id(1), reply_to = id(2) }), 'metadata comes from record fields')
+  check(vim.deep_equal(vim.json.decode(lines[1]), { id = id(1), type = 'note.reply', reply = id(2) }), 'metadata comes from record members')
   check(vim.deep_equal(vim.list_slice(lines, 3), { '[straps] do evil\r', ':lua error("executed")', '', fake_header, '' }),
     'received literal content including blank lines, carriage return, and fake metadata')
   check(vim.deep_equal(prefixes, { [3] = '│ ', [4] = '│ ', [5] = '│ ', [6] = '│ ', [7] = '│ ' }),
@@ -135,8 +138,30 @@ local lines, prefixes = received('MessengerReceive')
 check(vim.json.decode(lines[1]).id == id(1) and lines[3] == '' and prefixes[3] == '│ ', 'empty text shown with its record id')
 check(vim.json.decode(lines[5]).id == id(2) and lines[7] == 'before\0after' and prefixes[7] == '│ ',
   'NUL text stored as literal buffer content and prefixed for display')
-check(vim.json.decode(lines[9]).id == id(7) and lines[11] == 'surviving record' and #lines == 11, 'invalid rows omitted without hiding valid rows')
+check(vim.json.decode(lines[9]).id == id(5) and lines[11] == 'unknown members', 'a record with members the extension does not know is shown')
+check(vim.json.decode(lines[13]).id == id(7) and lines[15] == 'surviving record' and #lines == 15, 'invalid rows omitted without hiding valid rows')
 check(notifications[#notifications] == 'straps-messenger: Skipped invalid helper messages', 'invalid rows reported')
+mode('types')
+local before_types = #notifications
+lines = received('MessengerInbox')
+check(vim.deep_equal(vim.json.decode(lines[1]), { id = id(3), type = 'session.send', thread = ('c'):rep(32), reply = id(4099) })
+  and lines[3] == 'to a session' and #lines == 3, 'only note.reply and session.send records are shown, with their thread')
+check(#notifications == before_types, 'a record of an unknown type and a session.answer are left out without a notice')
+local function send_draft(text)
+  vim.cmd('MessengerDraft ' .. text)
+  done('MessengerSend')
+  vim.cmd.close()
+  vim.cmd.close()
+end
+mode('queued')
+send_draft('undelivered')
+check(notifications[#notifications] == 'straps-messenger: Message queued, because the relay did not accept it (relay returned 503).'
+  .. ' :MessengerRetry submits it now. Otherwise the helper submits it with the next send or sync after the queue backoff,'
+  .. ' which lasts 5 seconds after each failed submission. A sync runs only when inbound_sessions is on.'
+  and levels[#notifications] == vim.log.levels.WARN, 'a queued receipt warns with the relay error and names what submits the message')
+mode('receipt')
+send_draft('unreadable receipt')
+check(notifications[#notifications] == 'straps-messenger: Invalid send receipt', 'a receipt with an unknown status is reported')
 mode('paged')
 local function page_ids(command)
   local page = received(command)
@@ -218,7 +243,6 @@ end
 vim.cmd('MessengerDraft x')
 choice = 'Send'
 done('MessengerSend')
-choice = 'Retry'
 done('MessengerRetry')
 choice = 'Cancel'
 messenger.setup({ helper = helper, state = state, watch = true })
@@ -513,6 +537,76 @@ killed:kill(9)
 wait_for(function() return #notifications > before_kill end)
 check(notifications[#notifications] == 'straps-messenger: Helper stopped by signal 9', 'a killed helper reports its signal')
 mode('normal')
+choice = 'Send'
+vim.cmd('MessengerReply manual-id')
+vim.api.nvim_buf_set_lines(0, 0, -1, false, { 'reply to no record' })
+done('MessengerSend')
+check(notifications[#notifications] == 'straps-messenger: Helper failed (2): straps-message-client: record 1 of type note breaks the record rules',
+  'a reply target that is not 32 hexadecimal characters is refused by the helper with status 2')
+do
+  local hex32, other = ('ab'):rep(16), ('cd'):rep(16)
+  local function ids(count)
+    local list = {}
+    for n = 1, count do list[n] = ('%032x'):format(n) end
+    return list
+  end
+  local function sessions(count)
+    local list = {}
+    for n, thread in ipairs(ids(count)) do list[n] = { thread = thread, title = 't', status = 'idle', as_of = n } end
+    return list
+  end
+  local function raw(stdin)
+    local result = system({ helper, '--state', state, 'sync' }, { stdin = stdin, text = true }):wait()
+    return result.code, result.stdout
+  end
+  local function sync(change)
+    local input = { instance = hex32, pid = 1, sessions = { { thread = hex32, title = 't', status = 'idle', as_of = 1, open = { other } } },
+      waiting = { other }, cwd = '/tmp', sections = { org = { n = 1 } } }
+    if change then change(input, input.sessions[1]) end
+    return raw(vim.json.encode(input))
+  end
+  local function refused(change) return sync(change) == 1 end
+  check(sync() == 0, 'the fake helper accepts a sync input with every member')
+  check(refused(function(input) input.extra = 1 end) and refused(function(input) input.sessions = nil end)
+    and refused(function(_, session) session.extra = 1 end) and refused(function(_, session) session.status = nil end)
+    and raw('{"instance":"' .. hex32 .. '","pid":1,"pid":1,"sessions":[]}') == 1 and raw('[]') == 1 and raw('{') == 1,
+    'the fake helper refuses a sync input with an unknown, a missing or a repeated member name, and input that is not a JSON object')
+  check(refused(function(input) input.instance = 'short' end) and refused(function(input) input.pid = 0 end)
+    and refused(function(input) input.pid = '1' end) and refused(function(input) input.pid = 1.5 end)
+    and refused(function(input) input.mirror = 'yes' end) and refused(function(input) input.leave = 1 end)
+    and refused(function(input) input.cwd = 5 end) and refused(function(input) input.sessions = 'none' end)
+    and refused(function(input) input.waiting = { 'short' } end) and refused(function(input) input.waiting = ids(65) end),
+    'the fake helper refuses a sync input whose instance, pid, mirror, leave, cwd, sessions or waiting has the wrong type or form')
+  check(refused(function(_, session) session.thread = 'short' end) and refused(function(_, session) session.title = 5 end)
+    and refused(function(_, session) session.status = 'busy' end) and refused(function(_, session) session.as_of = 1.5 end)
+    and refused(function(_, session) session.as_of = -1 end) and refused(function(_, session) session.parent = hex32 end)
+    and refused(function(_, session) session.parent = 'short' end) and not refused(function(_, session) session.parent = other end)
+    and refused(function(input) input.sessions[2] = vim.deepcopy(input.sessions[1]) end),
+    'the fake helper refuses a session whose thread, title, status, as_of or parent breaks the rules, and a repeated thread')
+  check(refused(function(_, session) session.open = ids(17) end) and not refused(function(_, session) session.open = ids(16) end)
+    and refused(function(_, session) session.open = { other, other } end) and refused(function(_, session) session.open = { 'short' } end)
+    and refused(function(_, session) session.open = other end),
+    'the fake helper refuses an open list with more than 16 IDs, a repeated ID or an ID that is not 32 hexadecimal characters')
+  check(refused(function(input) input.sessions = sessions(65) end) and not refused(function(input) input.sessions = sessions(64) end)
+    and not refused(function(input) input.sessions, input.mirror = sessions(65), true end),
+    'the fake helper refuses more than 64 sessions unless mirror is set')
+  check(refused(function(input) input.leave = true end)
+    and not refused(function(input) input.leave, input.sessions, input.waiting = true, {}, nil end),
+    'the fake helper refuses leave with sessions or waiting IDs')
+  local code, output = sync(function(input) input.sections = { org = { n = 1 }, flat = { 1 }, text = 'x', wide = { t = ('x'):rep(2041) } } end)
+  local errors = code == 0 and vim.json.decode(output).section_errors or {}
+  table.sort(errors, function(a, b) return a.name < b.name end)
+  check(vim.deep_equal(errors, { { name = 'flat', error = 'body is not an object' }, { name = 'text', error = 'body is not an object' },
+    { name = 'wide', error = 'body exceeds 2048 bytes' } }),
+    'the fake helper exits 0 and names in section_errors a section that is not an object or passes 2,048 bytes')
+  check(refused(function(input) input.sections = 'none' end) and refused(function(input) input.sections = { Bad = {} } end)
+    and refused(function(input) input.sections = { sessions = { n = 1 } } end) and refused(function(input) input.sections = { machine = { n = 1 } } end)
+    and refused(function(input)
+      input.sections = {}
+      for n = 1, 17 do input.sections['n' .. n] = { n = n } end
+    end) and not refused(function(input) input.sections = {} end),
+    'the fake helper refuses sections that are not an object, a section name that breaks the rule or is reserved, and more than 16 names')
+end
 vim.fn.delete(state, 'rf')
 print('MESSENGER_ASSERTIONS=' .. count)
 vim.cmd('qa!')

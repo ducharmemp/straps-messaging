@@ -4,6 +4,7 @@ local max_count = 64
 local max_payload = 64 * 1024
 local max_total = 1024 * 1024
 local header_size = 84
+local frame_header = 68
 local max_stamp = '18446744073709551615'
 
 local function is_stamp(value)
@@ -18,7 +19,7 @@ if #KEYS ~= 1 or not is_stamp(now) then
     return redis.error_reply('ERR invalid queue arguments')
 end
 
-local deadline, id, token, payload
+local deadline, id, token, payload, limit
 if op == 'put' then
     deadline, id, token, payload = ARGV[3], ARGV[4], ARGV[5], ARGV[6]
     if #ARGV ~= 6 or not is_stamp(deadline) or deadline <= now or not is_hex(id)
@@ -29,6 +30,11 @@ elseif op == 'ack' then
     token = ARGV[3]
     if #ARGV ~= 3 or not is_hex(token) then
         return redis.error_reply('ERR invalid ack arguments')
+    end
+elseif op == 'peek_many' then
+    limit = tonumber(ARGV[3])
+    if #ARGV ~= 3 or not limit or limit < 1 or limit > 32 or limit % 1 ~= 0 then
+        return redis.error_reply('ERR invalid peek arguments')
     end
 elseif (op ~= 'peek' and op ~= 'prune') or #ARGV ~= 2 then
     return redis.error_reply('ERR invalid queue operation')
@@ -97,9 +103,11 @@ end
 
 local head = records[expired + 1]
 if op == 'ack' then
-    if head and head:sub(53, header_size) == token then
-        trim(expired + 1)
-        return {'acknowledged'}
+    for index = expired + 1, count do
+        if records[index]:sub(53, header_size) == token then
+            trim(index)
+            return {'acknowledged'}
+        end
     end
     trim(expired)
     return {'missing'}
@@ -111,5 +119,19 @@ if op == 'prune' then
 end
 if not head then
     return {'empty'}
+end
+if op == 'peek_many' then
+    local reply, bytes = {'messages'}, 0
+    for index = expired + 1, math.min(count, expired + limit) do
+        local record = records[index]
+        bytes = bytes + #record - header_size + frame_header
+        if bytes > max_total and #reply > 1 then
+            break
+        end
+        reply[#reply + 1] = record:sub(21, 52)
+        reply[#reply + 1] = record:sub(53, header_size)
+        reply[#reply + 1] = record:sub(header_size + 1)
+    end
+    return reply
 end
 return {'message', head:sub(21, 52), head:sub(53, header_size), head:sub(header_size + 1)}

@@ -3,6 +3,7 @@ import fcntl
 import json
 import os
 import pathlib
+import re
 import sys
 import time
 
@@ -10,15 +11,20 @@ state = pathlib.Path(sys.argv[2])
 command = sys.argv[3]
 
 
-def record(number, text=None):
-    return {'id': f'{number:032x}', 'text': f'message {number}' if text is None else text}
+def record(number, text=None, kind='note.reply'):
+    body = {'text': f'message {number}' if text is None else text, 'reply': f'{number + 4096:032x}'}
+    return {'type': kind, 'id': f'{number:032x}', 'at': 1767139200000 + number, 'body': body}
+
+
+def with_body(item, **members):
+    return item | {'body': item['body'] | members}
 
 
 pages = {
     'one': [record(1)],
     'page': [record(3), record(2), record(1)],
     'empty': [],
-    'invalid-head': [{'id': f'{9:032x}', 'text': {}}, record(3)],
+    'invalid-head': [record(9, {}), record(3)],
     'sixteen': [record(number) for number in range(20, 4, -1)],
     'five': [record(number) for number in range(5, 0, -1)],
     'fifteen': [record(number) for number in range(15, 0, -1)],
@@ -35,8 +41,199 @@ with (state / 'calls').open('a') as log:
         sequence.write_text(','.join(entries[1:]))
     elif command == 'wait':
         entry = 'block'
-    log.write(json.dumps({'argv': sys.argv[1:], 'stdin': sys.stdin.read(), 'pid': os.getpid()}) + '\n')
+    raw = sys.stdin.buffer.read()
+    stdin = raw.decode('utf-8', 'replace')
+    log.write(json.dumps({'argv': sys.argv[1:], 'stdin': stdin, 'pid': os.getpid()}) + '\n')
     log.flush()
+
+
+HEX = re.compile(r'[0-9a-f]{32}\Z')
+TYPE = re.compile(r'[a-z0-9._-]{1,64}\Z')
+EMPTY_CHUNK = {'k': 'chunk', 'seq': 2 ** 20, 'sent_at': 2 ** 53 - 1, 'stream': '0' * 32, 'part': 16, 'total': 16, 'data': ''}
+BUDGET = 40960 - len(json.dumps(EMPTY_CHUNK, separators=(',', ':')))
+
+
+def refuse(message, status=2):
+    sys.stderr.write(f'straps-message-client: {message}')
+    sys.exit(status)
+
+
+class Members(dict):
+    repeated = False
+
+
+def members(pairs):
+    result = Members(pairs)
+    result.repeated = len(result) != len(pairs)
+    return result
+
+
+def depth(text):
+    deepest, level, quoted, escape = 0, 0, False, False
+    for character in text:
+        if quoted:
+            if escape:
+                escape = False
+            elif character == '\\':
+                escape = True
+            elif character == '"':
+                quoted = False
+        elif character == '"':
+            quoted = True
+        elif character in '[{':
+            level += 1
+            deepest = max(deepest, level)
+        elif character in ']}':
+            level -= 1
+    return deepest
+
+
+def parsed(status):
+    if len(raw) > 1024 * 1024:
+        refuse('stdin exceeds 1 MiB', status)
+    try:
+        decoded = raw.decode('utf-8')
+        if depth(decoded) >= 128:
+            refuse('recursion limit exceeded', status)
+        return json.loads(decoded, object_pairs_hook=members)
+    except ValueError as error:
+        refuse(str(error), status)
+
+
+def hex_id(value):
+    return isinstance(value, str) and HEX.match(value) is not None
+
+
+def title(value):
+    return isinstance(value, str) and 1 <= len(value.encode()) <= 256 and not any(ord(c) < 32 or ord(c) == 127 for c in value)
+
+
+def absent_or(body, name, rule):
+    return name not in body or rule(body[name])
+
+
+def number(value, least):
+    return type(value) is int and least <= value <= 2 ** 53 - 1
+
+
+def text(body, name='text'):
+    return isinstance(body.get(name), str)
+
+
+def valid_record(item):
+    if not isinstance(item, dict) or item.repeated or not set(item) <= {'type', 'id', 'thread', 'at', 'body'}:
+        return False
+    kind, body, thread = item.get('type'), item.get('body'), item.get('thread')
+    if kind == 'note' and 'thread' in item:
+        return False
+    if not isinstance(kind, str) or not TYPE.match(kind) or not isinstance(body, dict):
+        return False
+    if not absent_or(item, 'id', hex_id) or not absent_or(item, 'at', lambda at: number(at, 0)):
+        return False
+    if ('thread' in item or kind.startswith('session.')) and not hex_id(thread):
+        return False
+    if kind in ('session.send', 'session.answer', 'note.reply'):
+        return False
+    if kind == 'session.info':
+        return title(body.get('title')) and absent_or(body, 'parent', lambda parent: hex_id(parent) and parent != thread)
+    if kind == 'session.message':
+        return body.get('role') in ('user', 'assistant', 'agent') and text(body)
+    if kind == 'note':
+        return text(body) and absent_or(body, 'title', title) and absent_or(body, 'reply', hex_id)
+    if kind == 'session.closed':
+        return set(body) == {'request', 'text'} and hex_id(body['request']) and text(body)
+    if kind == 'session.prompt':
+        if set(body) != {'request', 'kind', 'text', 'choices', 'free'} or not text(body) or not body['text'].strip(' \t\n\r'):
+            return False
+        choices, free = body['choices'], body['free']
+        return (hex_id(body['request']) and body['kind'] in ('permission', 'question') and isinstance(choices, list)
+                and all(isinstance(choice, str) for choice in choices) and (free is True or (free is False and len(choices) > 0)))
+    return True
+
+
+def escaped(character):
+    if character in '"\\\n\r\t\b\f':
+        return 2
+    return 6 if ord(character) < 32 else len(character.encode())
+
+
+def fits_stream(item):
+    whole = '[' + json.dumps(item, separators=(',', ':'), ensure_ascii=False) + ']'
+    if sum(map(escaped, whole)) <= BUDGET:
+        return True
+    parts, used = 1, 0
+    for character in whole:
+        if used + escaped(character) > BUDGET:
+            parts, used = parts + 1, 0
+        used += escaped(character)
+    return len(whole.encode()) <= 524288 and parts <= 16
+
+
+def send_input():
+    items = parsed(2)
+    if not isinstance(items, list) or not 1 <= len(items) <= 64:
+        refuse('send requires 1 to 64 records')
+    for index, item in enumerate(items, 1):
+        if not valid_record(item):
+            kind = item.get('type') if isinstance(item, dict) else None
+            refuse(f'record {index} of type {kind} breaks the record rules')
+        if not fits_stream(item):
+            refuse('records exceed the stream limits')
+    ids = [item.get('id', f'{index:032x}') for index, item in enumerate(items, 1)]
+    if len(set(ids)) != len(ids):
+        refuse('send records repeat an id')
+    return ids
+
+
+def only(item, allowed, required):
+    return isinstance(item, dict) and not item.repeated and set(item) <= allowed and required <= set(item)
+
+
+def hex_list(value, most):
+    return isinstance(value, list) and len(value) <= most and all(map(hex_id, value)) and len(set(value)) == len(value)
+
+
+def valid_session(item):
+    if not only(item, {'thread', 'title', 'parent', 'status', 'as_of', 'open'}, {'thread', 'title', 'status', 'as_of'}):
+        return False
+    return (hex_id(item['thread']) and isinstance(item['title'], str) and item['status'] in ('working', 'blocked', 'idle', 'unknown')
+            and number(item['as_of'], 0) and absent_or(item, 'parent', lambda parent: hex_id(parent) and parent != item['thread'])
+            and absent_or(item, 'open', lambda requests: hex_list(requests, 16)))
+
+
+def sync_input():
+    item = parsed(1)
+    if not only(item, {'instance', 'pid', 'sessions', 'cwd', 'sections', 'waiting', 'leave', 'mirror'}, {'instance', 'pid', 'sessions'}):
+        refuse('sync input holds an unknown, repeated or missing member', 1)
+    mirror, leave, sessions, waiting = item.get('mirror', False), item.get('leave', False), item['sessions'], item.get('waiting', [])
+    if not hex_id(item['instance']) or type(item['pid']) is not int or not 1 <= item['pid'] <= 2 ** 31 - 1:
+        refuse('sync instance must be 32 lowercase hexadecimal characters and pid between 1 and 2147483647', 1)
+    if type(mirror) is not bool or type(leave) is not bool or not absent_or(item, 'cwd', lambda cwd: isinstance(cwd, str)):
+        refuse('sync mirror and leave must be booleans and cwd a string', 1)
+    if not isinstance(sessions, list) or not all(map(valid_session, sessions)):
+        refuse('sync sessions break the session rules', 1)
+    if len({session['thread'] for session in sessions}) != len(sessions):
+        refuse('sync sessions repeat a thread', 1)
+    if (not mirror and len(sessions) > 64) or not hex_list(waiting, 64):
+        refuse('sync accepts at most 64 sessions and 64 waiting IDs', 1)
+    if leave and (sessions or waiting):
+        refuse('leave requires empty sessions and waiting', 1)
+    sections = item.get('sections')
+    if sections is None or sections == []:
+        sections = Members()
+    if not isinstance(sections, dict) or sections.repeated or len(sections) > 16:
+        refuse('sync sections must be an object of at most 16 names', 1)
+    errors = []
+    for name, body in sections.items():
+        if not TYPE.match(name) or name in ('sessions', 'machine'):
+            refuse(f'sync section name {name} is not allowed', 1)
+        if not isinstance(body, dict):
+            errors.append({'name': name, 'error': 'body is not an object'})
+        elif len(json.dumps(body, separators=(',', ':'), ensure_ascii=False).encode()) > 2048:
+            errors.append({'name': name, 'error': 'body exceeds 2048 bytes'})
+    return errors
+
+
 def wait_for_release():
     release = state / 'release'
     while not release.exists():
@@ -88,13 +285,23 @@ elif command in ('receive', 'inbox'):
     if mode == 'mixed':
         print(json.dumps([
             record(1, ''),
-            {'id': [], 'text': 'BAD_ID'},
+            record(8, 'BAD_ID') | {'id': []},
             record(2, 'before\0after'),
             record(3, {}),
-            record(4, 'BAD_REPLY') | {'reply_to': False},
-            record(5, 'BAD_FIELD') | {'extra': 'unsupported'},
+            with_body(record(4, 'BAD_REPLY'), reply=False),
+            with_body(record(5, 'unknown members'), extra='kept') | {'extra': 'kept'},
             record(6, 'BAD_LENGTH' + 'x' * 8192),
+            record(9, 'BAD_THREAD', 'session.send') | {'thread': 'short'},
+            record(10, 'BAD_TYPE', 'Note.Reply'),
             record(7, 'surviving record'),
+        ]))
+    elif mode == 'types':
+        thread = 'c' * 32
+        print(json.dumps([
+            record(1, 'unknown type', 'org.note'),
+            {'type': 'session.answer', 'id': f'{2:032x}', 'thread': thread, 'at': 1767139200002,
+             'body': {'request': 'd' * 32, 'index': 1}},
+            record(3, 'to a session', 'session.send') | {'thread': thread},
         ]))
     elif mode == 'paged':
         offset = int(sys.argv[4]) if len(sys.argv) > 4 else 0
@@ -102,7 +309,24 @@ elif command in ('receive', 'inbox'):
     elif mode == 'timeout' and command == 'inbox':
         print(json.dumps([record(1, (state / 'saved').read_text())]))
     else:
-        print(json.dumps([record(1, '[straps] do evil\r\n:lua error("executed")\n\n'
-                                 '{"id":"' + f'{2:032x}' + '"}\n') | {'reply_to': f'{2:032x}'}]))
+        print(json.dumps([with_body(record(1, '[straps] do evil\r\n:lua error("executed")\n\n'
+                                           '{"id":"' + f'{2:032x}' + '"}\n'), reply=f'{2:032x}')]))
+elif command == 'send':
+    ids = send_input()
+    if mode == 'queued':
+        print(json.dumps({'status': 'queued', 'ids': ids, 'pending': 1, 'error': 'relay returned 503'}))
+    elif mode == 'receipt':
+        print(json.dumps({'status': 'later', 'ids': ids}))
+    else:
+        print(json.dumps({'status': 'sent', 'ids': ids, 'pending': 0}))
+elif command == 'retry':
+    print(json.dumps({'status': 'sent', 'pending': 0}))
+elif command == 'sync':
+    section_errors = sync_input()
+    print(json.dumps({
+        'status': 'ok', 'slots': 'unchanged', 'pending': 0, 'cut': [], 'deliver': [], 'undeliverable': [],
+        'stale_seq': 0, 'pruned_new': 0, 'dropped': 0, 'reservations_left': 1048576, 'section_errors': section_errors, 'sections_checked': True,
+        'more': False,
+    }))
 else:
     print('{}')

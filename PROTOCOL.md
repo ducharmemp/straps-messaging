@@ -1,10 +1,10 @@
 # straps-messaging protocol
 
-This file specifies the encrypted message format that `straps-message-client` and the [Android app](https://github.com/ducharmemp/straps-messaging-android) exchange, and the pairing protocol that gives both sides their keys. Readers: people who implement or review a client. To set up messaging, follow [Get started](README.md#get-started) instead.
+This file specifies the encrypted message format that `straps-message-client`, the [Android app](https://github.com/ducharmemp/straps-messaging-android) and the iOS app exchange, and the pairing protocol that gives both sides their keys. Readers: people who implement or review a client. To set up messaging, follow [Get started](README.md#get-started) instead.
 
-## Message protocol v1
+## Message protocol v6
 
-The Rust client and Android app exchange encrypted envelopes. The relay accepts the compact envelope as an opaque HTTP body.
+The Rust client and the apps exchange encrypted envelopes. The relay accepts the compact envelope as an opaque HTTP body. Version 6 replaces versions 1 to 5; no client decodes the earlier versions. Update the relay, the helper, the Neovim extension and the apps together (see [Upgrading](README.md#upgrading)).
 
 ### Envelope
 
@@ -16,76 +16,128 @@ The protected header is a UTF-8 JSON object with exactly the following members. 
 | --- | --- |
 | `alg` | `dir` |
 | `enc` | `A256GCM` |
-| `v` | `1` for ordinary messages, `2` for titled editor messages, `3` for threaded editor messages, `4` for phone session messages, `5` for editor session lists |
+| `v` | `6` |
 | `pair` | Pair identifier, 32 lowercase hexadecimal characters |
 | `route` | Mailbox identifier, 32 lowercase hexadecimal characters |
 | `mid` | HTTP message identifier, 32 lowercase hexadecimal characters |
 | `direction` | `editor-to-app` or `app-to-editor` |
 
-The v1 plaintext is a UTF-8 JSON object containing `text` (a string) and, for a reply, `reply_to` (32 lowercase hexadecimal characters). Omit `reply_to` for messages that are not replies. Reject explicit `null`, duplicate or unknown members, invalid Unicode, trailing data, unsupported headers, and malformed compact encoding. JSON member order is not fixed.
+`v` changes only when the encryption or the plaintext framing below changes. New content is a new record type, record member, section or section member, and needs no new version.
 
-## Message protocol v2
+The plaintext is a UTF-8 JSON object whose `k` member is `chunk` or `section`. A chunk travels through the message queue and a section through a relay slot. Reject a chunk read from a slot and a section read from the queue. For both objects, reject explicit `null`, duplicate or unknown top-level members, invalid Unicode, trailing data other than JSON whitespace, unsupported headers, and malformed compact encoding. JSON member order is not fixed. Inside a record or a section `body`, the last of several members with one name applies.
 
-Version 2 adds one required plaintext member: `from`, a display title of 1 to 8,192 UTF-8 bytes with no ASCII control characters (U+0000–001F or U+007F). Accept v2 only in the `editor-to-app` direction. Version 1 forbids `from`. Ordinary editor sends continue to use v1. Pairing documents, relay routes and keys are unchanged.
+### Chunk
 
-## Message protocol v3
-
-Version 3 requires the v2 `from` field and adds `thread_id` to the encrypted plaintext, 32 lowercase hexadecimal characters that name one session buffer. The `:help straps-messenger-intro` section of `doc/straps-messenger.txt` states how the Neovim extension assigns the ID. Accept v3 only in the `editor-to-app` direction. Reject `thread_id` in v1 and v2.
-
-Group messages by pair and `thread_id`. Titles can change or match across threads. For ordinary replies, Android sets `reply_to` to the quoted message's `mid`.
-
-## Message protocol v4
-
-Version 4 carries a phone message addressed to one editor session. The plaintext holds `text`, `thread_id`, `seq` and `sent_at`, and may hold `reply_to`. Only v4 carries `seq` and `sent_at`. `seq` is a JSON integer from 1 to 2²⁰: the sender's reservation count after the reservation for this message, so each `seq` the sender assigns is higher than the one before. `sent_at` is a JSON integer from 0 to 2⁵³−1, the sender's wall clock in milliseconds since the Unix epoch. The sender sets both before encryption, so a retried envelope keeps them. The sender must not encrypt a v4 while an earlier v4 is not yet accepted by the relay; otherwise the earlier one, retried later, arrives with a lower `seq` and the receiver drops it. The Android app uses v4 for request answers, for chat that quotes a message with a `thread_id` in a conversation that holds a decoded session event other than `subagent`, and for chat addressed to a session on a live list (see [Message protocol v5](#message-protocol-v5)). It uses v1 for other replies. Accept v4 only in the `app-to-editor` direction. Reject `seq` and `sent_at` in v1 to v3, reject `from` in v4, and reject a non-integer or out-of-range value.
-
-## Session sync within v3 and v4
-
-The editor and Android app exchange JSON inside encrypted `text`. Each prefix ends with one ASCII space. Update both clients and the helper together. Earlier clients can mistake the JSON for chat.
-
-For each editor event, serialize one JSON object with required strings `kind` and `text`. Use `user`, `agent` or `assistant` for conversation text, `permission` for a tool review, `question` for a question and `closed` when a request ends. The other fields are `choices` (an ordered array of strings), `free` (a boolean allowing a free text answer, false when absent) and `request` (32 lowercase hexadecimal characters identifying the request). `permission` and `question` require `request`, non-blank `text`, and either a non-empty `choices` or `free` set to `true`. `closed` requires `request`. `user`, `agent` and `assistant` forbid `request`. The Android app drops an event that breaks one of these rules. Preserve the review text, including secrets, and the scope of each permission choice.
-
-For a subagent, send a separate event on the child's thread before its first message or request. Send ancestors' events first. The event must have exactly four fields: `kind` (`subagent`), `parent` (the direct parent's thread ID, 32 lowercase hexadecimal characters distinct from the child's ID), `text` (the parent title, with the same limits as `from`) and `status` (`working`, `idle` or `unknown`, for the child). Reserve `parent` and `status` for this kind. Use the latest complete event as metadata. It grants no permission to send chat or answer a request. The v5 session list stays unchanged.
-
-The editor reports `working` during a run, `idle` between runs and `unknown` when it lacks a run state. Repeat the event when the parent title or child status changes. Keep the last known parent ID and title after the parent closes. If the editor never observed the parent, omit the event.
-Split the serialized string into fragments. Send each as a v3 `text` beginning with `STRAPS/1 ` followed by a JSON object. For example:
-
-```text
-STRAPS/1 {"id":"00112233445566778899aabbccddeeff","part":1,"total":1,"data":"{\"kind\":\"user\",\"text\":\"Hello\"}"}
+```json
+{"k":"chunk","seq":17,"sent_at":1767139200000,"stream":"00112233445566778899aabbccddeeff","part":1,"total":1,"data":"[{\"type\":\"note\",\"id\":\"…\",\"at\":1767139200000,\"body\":{\"text\":\"Hello\"}}]"}
 ```
 
-Choose a random 32-character lowercase hexadecimal `id` per event. Each fragment has its own envelope `mid`. Number `part` from 1 through `total`, both JSON integers. Count the prefix and escaped JSON toward the `text` limit. Group fragments by pair, thread and event ID. Concatenate the `data` strings in part order and parse the event once all parts arrive. Never offer a decision on a partial review.
+A chunk has exactly these seven members, in both directions.
 
-Send an answer as v4 on the request's thread. Set `reply_to` to `request`, even when the thread falls outside the v5 list. Begin `text` with `STRAPS-ANSWER/1 ` followed by one JSON object:
+- `seq` is a JSON integer from 1 to 2²⁰: the sender's reservation count after the reservation for this chunk, so each `seq` a sender assigns is higher than the one before.
+- `sent_at` is a JSON integer from 0 to 2⁵³−1, the sender's wall clock in milliseconds since the Unix epoch. The sender sets `seq` and `sent_at` before encryption, so a retried envelope keeps them.
+- `stream` is 32 lowercase hexadecimal characters chosen at random per stream. `part` and `total` are JSON integers with 1 ≤ `part` ≤ `total` ≤ 16.
+- `data` is a string. The `data` strings of a stream's parts, concatenated in part order, are one JSON array of [records](#record). The concatenation holds at most 524,288 bytes.
 
-```text
-STRAPS-ANSWER/1 {"index":2}
-STRAPS-ANSWER/1 {"text":"Wait for the migration review."}
+A sender packs whole records into one chunk with `total` 1, up to the plaintext limit. It splits only a record that does not fit one chunk, into a stream that holds that record alone. The apps send only streams with `total` 1.
+
+A sender keeps one ordered list of envelopes that the relay has not yet accepted, and submits them strictly in `seq` order. It must not submit a chunk while an earlier one is not yet accepted; otherwise the earlier one, retried later, arrives with a lower `seq` and the receiver drops it.
+
+A receiver stores the highest `seq` it accepted per pair and drops a chunk whose `seq` is not higher. It stores a partial stream before it acknowledges the chunk, and discards a partial stream when a chunk of another stream arrives or a part arrives out of order. It parses the records only when every part has arrived. Never offer a decision on a partial record.
+
+A receiver that reads an envelope that it cannot authenticate or parse acknowledges it, drops it and counts it, so one bad envelope cannot block the queue. The same rule removes a version 1 to 5 envelope that was queued before the upgrade.
+
+The relay can serve a batch again when an acknowledgment was lost. A receiver stores the message identifiers of the last batch it saved, and acknowledges a chunk with one of those identifiers without counting it as a replay.
+
+### Record
+
+```json
+{"type":"session.message","id":"00112233445566778899aabbccddeeff","thread":"0123456789abcdef0123456789abcdef","at":1767139200000,"body":{"role":"assistant","text":"Done."}}
 ```
 
-`index` selects a choice by its 1-based integer position. Accept a string `text` only when the question allows free text. Match the thread and request against a pending prompt. The first valid response in Neovim or on the phone wins. **Never treat a reserved answer as chat or a legacy reply, even if the answer is malformed or late.** Ordinary messages cannot decide permissions.
+| Member | Value |
+| --- | --- |
+| `type` | 1 to 64 characters from `a`–`z`, `0`–`9`, `.`, `_` and `-` |
+| `id` | 32 lowercase hexadecimal characters, random per record |
+| `thread` | 32 lowercase hexadecimal characters that name one session buffer. Required when `type` begins with `session.`; optional otherwise |
+| `at` | JSON integer from 0 to 2⁵³−1, the sender's wall clock in milliseconds when it created the record |
+| `body` | A JSON object |
 
-The editor queues outgoing sync events in memory until it sends them. Exiting can lose queued events. Relay retention and envelope limits still apply to each fragment.
-## Message protocol v5
+A record is well formed when it is a JSON object that holds `type`, `id`, `at` and `body` with the value forms above, and a `thread` of the form above when one is required or present. A receiver drops a record that is not well formed, and drops a record whose `id` it already stores.
 
-Version 5 carries the editor's list of sessions. The plaintext is `{"sent_at","sessions":[{"thread_id","from"}, ...]}` followed by spaces (0x20) to exactly 40,960 bytes. It starts with `{`, holds 0 to 64 sessions with distinct `thread_id`s, and each `from` holds 1 to 256 UTF-8 bytes with no ASCII control characters. `sent_at` follows the v4 rule. Receivers require the 40,960-byte length, remove the trailing spaces, require the remaining text to start with `{` and end with `}`, and parse it. The padding hides the session count and title lengths from the relay, as m3 padding does. Accept v5 only in the `editor-to-app` direction. The relay can serve an older session list in place of the newest, so a receiver must keep the highest `sent_at` it accepted per pair and reject a list with a lower or equal one. One exception applies: the receiver replaces a stored list whose `sent_at` is more than 2 hours ahead of its own clock. Without the exception, a list that an editor with a fast clock stamped would block every list the editor sends after its clock is set right. The helper rewrites the list at least every 30 minutes while a caller runs `sync` that often and the relay accepts the writes, so a receiver can treat a list older than 30 minutes as stale. The Android app treats a list as live while its age by the phone clock is from −24 hours to under 2 hours, and, in a conversation that holds no decoded session event other than `subagent`, sends v4 chat only to a session on a live list. A v5 envelope never enters the message queue: the editor writes it to the route's latest slot (see [Relay latest slot](#relay-latest-slot)).
+**A receiver stores every well-formed record as it arrived, including a record whose type it does not know and members it does not know, and acts only on the types and members it knows.** It does not show an unknown record, count it as unread or raise an alert for it. A later client version can read the stored records.
 
-## Relay latest slot
+Three types are strict, because they carry decisions. For `session.prompt`, `session.closed` and `session.answer`, the record and its `body` must hold exactly the members listed here. A receiver drops a strict record that breaks its rules. **Never treat a `session.answer` as chat, even if it is malformed or late.**
 
-Each route has one overwritable slot that holds the newest session list. The editor writes it with `PUT /v1/mailboxes/{route}/latest`, the route's send token and a new random `Message-Id`; the app reads it with `GET` and the receive token, and uses the returned `Message-Id` as `mid` when it decodes. A write replaces the previous envelope. The slot expires 7 days after the last write. A relay that answers `404` or `405` does not support the slot. The HTTP details are in [the relay README](relay/README.md#http-protocol).
+Types from the editor to the app:
+
+| Type | Body |
+| --- | --- |
+| `session.info` | `title` (1 to 256 UTF-8 bytes, no ASCII control characters) and, for a subagent, `parent` (the direct parent's thread ID, distinct from `thread`). Send it before the thread's first other record and when either value changes. Send ancestors first. |
+| `session.message` | `role` (`user`, `assistant` or `agent`) and `text` |
+| `session.prompt` | `request` (32 lowercase hexadecimal characters), `kind` (`permission` or `question`), `text` (holding at least one character other than U+0020, U+0009, U+000A and U+000D), `choices` (an ordered array of strings) and `free` (a boolean that allows a free text answer). Either `choices` is non-empty or `free` is `true`. Preserve the review text, including secrets, and the scope of each permission choice. |
+| `session.closed` | `request` and `text` |
+| `note` | `text`, and optionally `title` (the `session.info` title rule) and `reply` (the `id` of a `note.reply`). A message outside a session: a sender sets no `thread`, and a receiver ignores one. |
+
+Types from the app to the editor. Each `text` holds at most 8,192 UTF-8 bytes.
+
+| Type | Body |
+| --- | --- |
+| `session.send` | `text`, and optionally `reply` (the `id` of a record in the thread). Chat for the session; it can start or steer the session. |
+| `session.answer` | `request`, and exactly one of `index` (a JSON integer from 1 to 2⁵³−1, the 1-based position of a choice) and `text` (accepted only when the prompt allows free text). Match `thread` and `request` against a pending prompt. The first valid response in Neovim or on the phone wins. |
+| `note.reply` | `text` and `reply` (the `id` of a `note`) |
+
+A `session.info` grants no permission to send chat or answer a request. The app keeps the last `title` and `parent` it received for a thread after the session closes.
+
+The editor queues outgoing records in memory until the helper accepts them. Exiting can lose queued records. Relay retention and envelope limits apply to each chunk.
+
+### Section
+
+```json
+{"k":"section","name":"sessions","sent_at":1767139200000,"body":{"items":[],"cut":0}}
+```
+
+A section holds state that the editor overwrites, where a chunk holds events that it appends. A section has exactly these four members: `k`, `name` (the record `type` character rule), `sent_at` (the chunk rule) and `body` (a JSON object). The sender follows the JSON with spaces (0x20) to exactly 1,024, 4,096, 16,384 or 40,960 bytes, the smallest of the four that fits. Receivers require one of the four lengths, remove the trailing spaces, require the remaining text to start with `{` and end with `}`, and parse it. The padding hides most of the content length from the relay. Accept a section only in the `editor-to-app` direction.
+
+A receiver stores a section it does not know by `name`, and ignores and keeps `body` members it does not know.
+
+The relay can serve an older section in place of the newest, so a receiver keeps the highest `sent_at` it accepted per pair and `name`, and rejects a section with a lower or equal one. One exception applies: the receiver replaces a stored section whose `sent_at` is more than 2 hours ahead of its own clock. Without the exception, a section that an editor with a fast clock stamped would block every section the editor sends after its clock is set right. The receiver keeps the highest `sent_at` for a name after the section itself is gone. A sender gives each new envelope of a section a `sent_at` higher than the one before it for that name, also after its clock steps back or after it stopped publishing the name for a time.
+
+Sections that this specification defines:
+
+- `sessions`: `{"items":[…],"cut":n}`. `items` holds 0 to 64 objects with distinct `thread` values. Each holds `thread`, `title` (the `session.info` rule), `status` (`working`, `blocked`, `idle` or `unknown`; a receiver reads any other string as `unknown`), `as_of` (a JSON integer, the editor's wall clock in milliseconds when the item's other members last changed), and optionally `parent` (a thread ID) and `open` (an array of at most 16 request IDs, the session's open prompts; absent when the editor does not send session records or the session has more than 16 open prompts). `cut` is the count of sessions that the 64-item limit left out. The editor reports `working` during a run, `blocked` while a run waits for the user, `idle` between runs and `unknown` when it lacks a run state.
+- `machine`: `{"host","instances":[{"id","cwd","sessions"}]}`. `host` is the machine's host name, at most 255 UTF-8 bytes. `instances` holds at most 16 running Neovim instances: `id` (32 lowercase hexadecimal characters), `cwd` (the working directory, cut to 256 UTF-8 bytes) and `sessions` (the count of that instance's sessions).
+- Any other name belongs to an extension. The helper publishes it as `{"instances":[{"id","body"}]}`, one entry per Neovim instance that supplied a body.
+
+A receiver uses a `sessions` section as follows.
+
+- A thread that is absent from the section has ended when `cut` is 0 and the section's `sent_at` is later than the `at` of the newest record the receiver received from the editor for the thread (its own `session.send` and `session.answer` records carry the phone's clock and do not count); both times come from the editor machine's clock. Otherwise the receiver cannot tell, and treats the status as `unknown`: records can arrive before the section that lists their session.
+- A prompt is open until its `session.closed` arrives, until the receiver stores its own `session.answer` for it, or until an item for its thread has an `as_of` later than the prompt's `at` and an `open` list without its `request`. The two times come from the same editor clock.
+- A session with a non-empty `open` list waits for the user, whatever its `status` says.
+
+## Relay slots
+
+Each route has 16 overwritable slots, numbered 0 to 15. The editor writes a section with `PUT /v1/mailboxes/{route}/slots/{n}`, the route's send token and a `Message-Id`; the app reads it with `GET` and the receive token, and uses the returned `Message-Id` as `mid` when it decodes. A write replaces the previous envelope. A slot expires 7 days after its last write. The helper assigns slot numbers; a receiver identifies a section by its `name` and ignores the number. A relay that answers `404` or `405` does not support slots.
+
+`GET /v1/mailboxes/{route}/slots` with the receive token lists the live slots: `{"slots":[{"n":0,"id":"<Message-Id>","age":12}]}`, where `age` is the whole seconds since the slot's last write by the relay's clock. A receiver reads a slot only when its `id` differs from the one it stored, and deletes a stored section when its slot number leaves the listing, except the `sessions` section: a relay slot expires 7 days after its last write, and the receiver keeps the last session list, also when a section of another name takes its slot number, so that ended sessions and closed prompts stay ended and closed. When a receiver rejects a slot's new envelope, it keeps the section it stored from that slot and does not read that `id` again.
+
+A `PUT` with the `Message-Id` and body of the stored envelope is a touch: it resets the slot's age and expiry and changes nothing else. The helper touches the `machine` slot every 60 seconds while a Neovim instance runs `sync`, and every other slot that an instance still supplies every 30 minutes. A receiver reads the editor's liveness from the `age` of the `machine` slot, so neither device's clock affects it. The relay can misreport `age`; the value affects display only. A section name that no instance supplies is no longer touched, and the helper reuses its slot number 7 days after the last write.
+
+The HTTP details are in [the relay README](relay/README.md#http-protocol).
 
 ## Message limits
 
-Each limit applies: at most 65,536 envelope bytes, 1,024 decoded header bytes, 49,152 decoded plaintext JSON bytes, and 8,192 UTF-8 bytes in `text`. JSON escaping can exceed a serialization limit even when the text meets its own limit.
+Each limit applies: at most 65,536 envelope bytes, 1,024 decoded header bytes and 40,960 decoded plaintext bytes. The relay returns at most 32 envelopes and 1,048,576 body bytes per batch read. JSON escaping counts toward each limit.
 
 ## Trust and key use
 
 Supply the expected pair, direction, and route from trusted local configuration. Supply the expected message identifier from the HTTP operation. Select the receive key from local configuration. Accept plaintext only after verifying the authentication tag and comparing all four authenticated fields with the expected context. An authenticated envelope alone grants no permission to start or steer Straps and does not establish freshness.
 
-With `session_sync` on, the editor trusts the existing paired phone to read full reviews and grant permissions. For v4 delivery, the helper checks that `seq` exceeds every earlier accepted sequence number, `sent_at` falls within 24 hours of its clock and a running Neovim owns the thread. The v5 list advertises at most 64 sessions. The helper can route answers to registered owners beyond that limit. Handle reserved answers as described in [Session sync](#session-sync-within-v3-and-v4). Ordinary chat can start or steer the addressed session.
+With `session_sync` on, the editor trusts the existing paired phone to read full reviews and grant permissions. Before the helper delivers a `session.send` or `session.answer`, it checks that the chunk's `seq` exceeds every earlier accepted sequence number, that the chunk's `sent_at` falls within 24 hours of its clock and that a running Neovim owns the thread. The `sessions` section advertises at most 64 sessions. The helper can route answers to registered owners beyond that limit.
 
-The relay can withhold a v4, which is lost once a later `seq` is accepted, and can delay one by up to 24 hours by the two clocks. The relay can read all protected header fields. It cannot decrypt `text`, `from`, `thread_id`, `reply_to`, `seq`, `sent_at` or a v5 session list without a direction key. The header's `v` shows the envelope version.
+The relay can withhold a chunk, which is lost once a later `seq` is accepted, and can delay one by up to 24 hours by the two clocks. The relay can read all protected header fields, the size of each envelope, which of the four section sizes a slot holds, the slot number and the time of each write and touch. It cannot decrypt a chunk or a section without a direction key.
 
-Provision independent random 32-byte keys for the two directions, either with `pair` (see [Pairing protocol v1](#pairing-protocol-v1)) or through an authenticated, confidential channel outside the relay. File import confirms the relay origin and pair identity; confirmation alone cannot authenticate the pairing file. Static keys provide no forward secrecy. The sender must persist a reservation before each encryption and stop after at most 2²⁰ reservations per direction key. Replace keys if reservation state is lost or restored. Retry a submission with the same message identifier and exact saved envelope bytes. The latest slot is the exception: the editor encrypts each slot write under a new reservation and a new random identifier and never resends saved bytes. Store duplicate detection, including the highest accepted v4 `seq`, before acknowledging a message. The receiving client keeps the highest accepted v4 `seq` and drops any v4 whose `seq` is not higher, before and after it prunes old records, so the relay cannot replay a v4. The receiving helper reports a v4 whose `sent_at` differs from its clock by more than 24 hours as undeliverable, except when the helper's legacy `reply` command returns a matching reply without checking the clock. v1 to v3 duplicate detection compares message identifiers with the stored records and ends when a record is pruned.
+Provision independent random 32-byte keys for the two directions, either with `pair` (see [Pairing protocol v1](#pairing-protocol-v1)) or through an authenticated, confidential channel outside the relay. File import confirms the relay origin and pair identity; confirmation alone cannot authenticate the pairing file. Static keys provide no forward secrecy. The sender must persist a reservation before each encryption and stop after at most 2²⁰ reservations per direction key. Replace keys if reservation state is lost or restored. Retry a queue submission with the same message identifier and exact saved envelope bytes. A slot write differs: the editor encrypts each changed section under a new reservation and a new random identifier, and a touch resends the saved identifier and bytes without a reservation. The helper encrypts a section when its content changed, at most once per 5 seconds per section except when a Neovim leaves, and encrypts an unchanged section again when its last slot write is 6 days old, because each encryption uses a reservation. Store duplicate detection, including the highest accepted `seq` and the last batch's message identifiers, before acknowledging a message. The receiver keeps the highest accepted `seq` before and after it prunes old records, so the relay cannot replay a chunk. Record `id` duplicate detection compares with the stored records and ends when a record is pruned.
 
 If anyone other than the pair's two devices may hold a key, clients must reject envelopes under it. Provision a fresh pair, routes, and keys. [Compromised pairs](relay/README.md#compromised-pairs) in the relay README gives the relay operator's steps.
 
