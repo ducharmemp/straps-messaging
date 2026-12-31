@@ -17,7 +17,7 @@ The command exits with status 0 and its last line reports that every inverted as
 
 ## Continuous integration
 
-`.github/workflows/ci.yml` runs the extension tests against a pinned Straps revision, and builds the helper and relay packages, whose builds run the Rust tests, on each push and pull request. A manual run (`workflow_dispatch`) also runs the NixOS checks below. When the extension needs a newer Straps, update the revision in the workflow.
+`.github/workflows/ci.yml` runs the extension tests against a pinned Straps revision on Neovim from nixpkgs and on a pinned Neovim nightly, and builds the helper and relay packages, whose builds run the Rust tests, on each push and pull request. A manual run (`workflow_dispatch`) also runs the NixOS checks below. When the extension needs a newer Straps, update the revision in the workflow.
 
 ## Run the NixOS checks
 

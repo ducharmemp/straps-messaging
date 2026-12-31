@@ -59,7 +59,8 @@ check(vim.deep_equal(spawned, { 'straps-message-client', '--state', vim.fn.stdpa
 check(vim.fn.isdirectory(vim.fn.stdpath('state')) == 1, 'setup creates the state parent')
 check(vim.fn.isdirectory(vim.fn.stdpath('state') .. '/straps-messenger') == 0, 'setup leaves state creation to the helper')
 for _, name in ipairs({ 'Draft', 'Inbox', 'Receive', 'Reply', 'Retry', 'Send', 'Watch' }) do
-  check(vim.startswith(vim.api.nvim_get_commands({})['Messenger' .. name].definition, 'straps-messenger: '), 'Messenger' .. name .. ' has a description')
+  local command = vim.api.nvim_get_commands({})['Messenger' .. name]
+  check(vim.startswith(command.desc or command.definition, 'straps-messenger: '), 'Messenger' .. name .. ' has a description')
 end
 local bin = vim.fn.tempname()
 vim.fn.mkdir(bin, 'p')

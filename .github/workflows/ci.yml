@@ -10,6 +10,7 @@ permissions:
 
 env:
   NIXPKGS_REF: github:NixOS/nixpkgs/332be32d7d0c4a8958a51915e145e99171b16107
+  NVIM_NIGHTLY_REF: github:nix-community/neovim-nightly-overlay/28cce910aab26a7b01f25205c1407b577f724acc
 
 jobs:
   extension:
@@ -23,10 +24,18 @@ jobs:
           ref: 0704ecb53698debee302fe6fe0e3710ce46d6432
           path: .straps
       - uses: cachix/install-nix-action@v31
+        with:
+          extra_nix_config: |
+            extra-substituters = https://nix-community.cachix.org
+            extra-trusted-public-keys = nix-community.cachix.org-1:mB9FSh9qf2dCimDSUo8Zy7bkq5CX+/rkCWyvRCYg3Fs=
       - name: Run extension specs
         env:
           STRAPS_ROOT: ${{ github.workspace }}/.straps
         run: nix shell "$NIXPKGS_REF#python3" "$NIXPKGS_REF#neovim" -c python3 tests/plugin/run.py
+      - name: Run extension specs on Neovim nightly
+        env:
+          STRAPS_ROOT: ${{ github.workspace }}/.straps
+        run: nix shell "$NIXPKGS_REF#python3" "$NVIM_NIGHTLY_REF#default" -c python3 tests/plugin/run.py
 
   helper:
     runs-on: ubuntu-latest
