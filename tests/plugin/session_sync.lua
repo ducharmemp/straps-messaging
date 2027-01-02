@@ -49,6 +49,7 @@ vim.system = function(argv, opts, cb)
     end
     return true
   end
+  function job.write() end
   function job.finish(data)
     if not leave() then return end
     opts.stdout(nil, vim.json.encode(data))
@@ -609,7 +610,16 @@ local late = session()
 local late_emit = messenger.emit(late, 'org.note', { late = true })
 flush()
 check(hex(late_emit) and open_calls('send') == 0, 'emit for an unregistered session waits for registration')
-sync_ok(take('sync'))
+local process_group = require('straps.process_group')
+local listed_roots = process_group.roots
+process_group.roots = function() return { { pid = 201, bufnr = parent }, { pid = 202, bufnr = child } } end
+sync_ok(take('sync'), { live_ms = 60000 })
+local live_job = take('live')
+local roots_path = ('%s/roots-%s.json'):format(dir, vim.g.straps_messenger_instance)
+check(vim.deep_equal(vim.json.decode(table.concat(vim.fn.readfile(roots_path))).roots, { { pid = 201, thread = parent_id }, { pid = 202, thread = thread } }),
+  'with session_sync on, a subagent process belongs to the subagent thread')
+live_job.finish({ status = 'ended' })
+process_group.roots = listed_roots
 local late_records = sent()
 check(types(late_records) == 'session.info org.note' and late_records[2].id == late_emit, 'an emitted record follows the session.info of its thread')
 for _, kind in ipairs({ 'session.custom', 'note', 'note.extra' }) do
@@ -619,6 +629,7 @@ for _, kind in ipairs({ '', 'Upper', ('a'):rep(65), 'two words', 5 }) do
   check(select(2, messenger.emit(child, kind, { n = 1 })):find('type must hold 1 to 64 characters', 1, true) ~= nil,
     'emit refuses a malformed type: ' .. tostring(kind))
 end
+check(select(2, messenger.emit(nil, 'machine.watch', { n = 1 })) == 'only the phone sends machine.watch', 'emit refuses the type machine.watch')
 check(hex(messenger.emit(nil, ('a'):rep(64), { n = 1 })) and hex(messenger.emit(nil, 'sessions', { n = 1 })) and hex(messenger.emit(nil, 'notes', { n = 1 })),
   'emit accepts a 64-character type and types that only resemble the reserved ones')
 sent()

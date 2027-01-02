@@ -1,4 +1,7 @@
 use super::*;
+
+mod live_tests;
+
 use serde_json::{Value, json};
 use std::{
     cell::Cell,
@@ -392,6 +395,8 @@ impl Side {
             now_ms: now,
             host: "testhost",
             stat,
+            system: json!({"cores":1}),
+            lease_ms: None,
         };
         let result = sync(&self.store, &mut self.state, &mut self.fake, &bytes, &local);
         self.reload();
@@ -1700,7 +1705,7 @@ fn sync_writes_sections() {
                 name: "machine".into(),
                 sent_at: NOW,
                 body: object(
-                    json!({"host":"testhost","instances":[{"id":instance(1),"cwd":"/work","sessions":1}]}),
+                    json!({"host":"testhost","instances":[{"id":instance(1),"cwd":"/work","sessions":1}],"system":{"cores":1},"live":true}),
                 ),
             },
     );
@@ -2268,7 +2273,10 @@ fn sync_leave_pending_and_counts() {
     check(
         "leave-sections-empty",
         e.section("sessions").body == object(json!({"items":[],"cut":0}))
-            && e.section("machine").body == object(json!({"host":"testhost","instances":[]}))
+            && e.section("machine").body
+                == object(
+                    json!({"host":"testhost","instances":[],"system":{"cores":1},"live":true}),
+                )
             && e.state.instances.is_empty(),
     );
     check(
@@ -3733,7 +3741,8 @@ fn sync_leave_ignores_hold() {
     );
     check(
         "leave-inside-hold-writes-machine",
-        e.section("machine").body == object(json!({"host":"testhost","instances":[]}))
+        e.section("machine").body
+            == object(json!({"host":"testhost","instances":[],"system":{"cores":1},"live":true}))
             && e.state.slots["machine"].id != machine.id
             && e.fake.slot_puts.len() == 4
             && e.state.reservations == 4,
@@ -3774,6 +3783,8 @@ impl Watch {
             now_ms: now,
             host: "testhost",
             stat: &no_stat,
+            system: json!({"cores":1}),
+            lease_ms: None,
         };
         let bytes = serde_json::to_vec(input).unwrap();
         sync(&store, &mut state, &mut self.fake, &bytes, &local).unwrap()
@@ -4264,7 +4275,10 @@ fn leave_writes_during_slot_backoff() {
         "leave-during-slot-backoff-empties-relay-sections",
         left == json!({"status":"ok","slots":"sent","cut":[]})
             && e.section("sessions").body == object(json!({"items":[],"cut":0}))
-            && e.section("machine").body == object(json!({"host":"testhost","instances":[]}))
+            && e.section("machine").body
+                == object(
+                    json!({"host":"testhost","instances":[],"system":{"cores":1},"live":true}),
+                )
             && e.fake.slot_puts.len() == 6
             && slots(&e) == (0, 0),
     );
@@ -4454,7 +4468,12 @@ fn reversed() -> Vec<(&'static str, &'static str)> {
 
 #[test]
 fn every_check_is_reversed() {
-    let mut found: Vec<String> = include_str!("cli_tests.rs")
+    let sources = [
+        include_str!("cli_tests.rs"),
+        include_str!("cli_tests/live_tests.rs"),
+    ]
+    .concat();
+    let mut found: Vec<String> = sources
         .split("check(")
         .skip(1)
         .filter_map(|rest| {
@@ -5550,5 +5569,171 @@ const REVERSED: &[(&str, &[&str])] = &[
     (
         "pair_command_lost_final_message_removes_state",
         &["lost-final-error", "lost-final-no-state"],
+    ),
+    (
+        "live_tests::live_watch_starts_a_lease_and_is_not_stored",
+        &[
+            "live-watch-not-stored",
+            "live-watch-lease",
+            "live-lease-private",
+        ],
+    ),
+    (
+        "live_tests::live_watch_with_a_wrong_clock_starts_no_lease",
+        &[
+            "live-watch-clock",
+            "live-watch-clock-ahead",
+            "live-watch-clock-not-stored",
+        ],
+    ),
+    (
+        "live_tests::live_watch_overtaken_by_a_send_is_not_a_replay",
+        &["live-late-watch", "live-late-mixed"],
+    ),
+    (
+        "live_tests::live_app_role_keeps_a_watch",
+        &["live-app-role"],
+    ),
+    (
+        "live_tests::live_editor_cannot_send_a_watch",
+        &["live-editor-send", "live-app-send"],
+    ),
+    (
+        "live_tests::live_lease_bounds",
+        &[
+            "live-lease-left",
+            "live-lease-over",
+            "live-lease-clock-back",
+            "live-lease-malformed",
+            "live-lease-shared-file",
+        ],
+    ),
+    (
+        "live_tests::live_boot_is_steady",
+        &["live-boot-first", "live-boot-kept", "live-boot-new"],
+    ),
+    (
+        "live_tests::live_description_is_steady",
+        &["live-describe-steady", "live-describe-values"],
+    ),
+    (
+        "live_tests::live_sync_reports_the_lease",
+        &[
+            "live-sync-ms",
+            "live-machine-members",
+            "live-sync-none",
+            "live-machine-steady",
+            "live-sync-floor",
+            "live-sync-floor-error",
+        ],
+    ),
+    (
+        "live_tests::live_sync_without_support_or_slot",
+        &[
+            "live-sync-unsupported",
+            "live-sync-backoff",
+            "live-sync-full",
+        ],
+    ),
+    (
+        "live_tests::live_section_name_is_reserved",
+        &["live-name-refused", "live-name-others", "live-name-saved"],
+    ),
+    (
+        "live_tests::live_block_reservation",
+        &[
+            "live-block-count",
+            "live-block-base",
+            "live-block-restart",
+            "live-block-short",
+            "live-block-floor",
+            "live-block-spent",
+            "live-block-limit",
+        ],
+    ),
+    ("live_tests::live_slot_is_not_shared", &["live-slot-unique"]),
+    (
+        "live_tests::live_processes_follow_the_roots",
+        &[
+            "live-roots-tree",
+            "live-roots-reused",
+            "live-roots-leader-gone",
+            "live-roots-once",
+        ],
+    ),
+    (
+        "live_tests::live_busiest_twenty",
+        &[
+            "live-busiest-cut",
+            "live-busiest-first",
+            "live-busiest-groups",
+        ],
+    ),
+    (
+        "live_tests::live_network_interfaces",
+        &["live-network-physical", "live-network-virtual"],
+    ),
+    (
+        "live_tests::live_publishes_until_the_lease_ends",
+        &[
+            "live-run-ended",
+            "live-run-count",
+            "live-run-state-lock-free",
+            "live-run-pace",
+            "live-run-order",
+            "live-run-process",
+            "live-run-process-cpu",
+            "live-run-body",
+            "live-run-dead-roots",
+        ],
+    ),
+    (
+        "live_tests::live_stops_when_the_input_closes",
+        &["live-input-closed"],
+    ),
+    (
+        "live_tests::live_stops_on_a_refused_write_and_a_held_lock",
+        &["live-run-refused", "live-run-busy"],
+    ),
+    (
+        "live_tests::live_input_reader_reports_the_end_of_file",
+        &["live-input-open", "live-input-end"],
+    ),
+    (
+        "live_tests::live_stops_when_the_lease_file_goes",
+        &["live-lease-removed"],
+    ),
+    (
+        "live_tests::live_needs_the_editor_role",
+        &["live-app-refused"],
+    ),
+    (
+        "live_tests::live_reports_writes_that_keep_failing",
+        &[
+            "live-write-error",
+            "live-write-error-only",
+            "live-write-error-once",
+            "live-write-error-between-blocks",
+            "live-write-error-reservations",
+            "live-write-error-input",
+            "live-write-error-input-after-block",
+        ],
+    ),
+    (
+        "live_tests::live_network_directions",
+        &["live-network-directions"],
+    ),
+    (
+        "live_tests::live_continues_when_the_lease_is_renewed",
+        &[
+            "live-renewed-blocks",
+            "live-renewed-order",
+            "live-renewed-instance",
+            "live-dead-instance",
+        ],
+    ),
+    (
+        "live_tests::live_write_gives_up_after_two_seconds",
+        &["live-write-timeout"],
     ),
 ];

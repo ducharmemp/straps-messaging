@@ -36,6 +36,7 @@ local real_system = vim.system
 vim.system = function(argv, opts, cb)
   if not vim.startswith(argv[1], helper) then return real_system(argv, opts, cb) end
   local p = { argv = argv, opts = opts or {}, exit = cb, command = argv[4], started = vim.uv.hrtime() }
+  function p.write(_, data) p.closed = data == nil end
   function p.kill()
     if p.done then return end
     p.killed, p.done = true, true
@@ -471,8 +472,8 @@ local removed = next_call('sync')
 check(input(removed).sections == nil, 'a removed section leaves the sync input')
 finish(removed, sync_output())
 local refused_wait = next_call('wait')
-for _, name in ipairs({ 'sessions', 'machine' }) do
-  check(select(2, messenger.section(name, { n = 1 })) == 'the sessions and machine sections belong to straps-messenger', 'section refuses the name ' .. name)
+for _, name in ipairs({ 'sessions', 'machine', 'stats' }) do
+  check(select(2, messenger.section(name, { n = 1 })) == 'the sessions, machine and stats sections belong to straps-messenger', 'section refuses the name ' .. name)
 end
 for _, name in ipairs({ '', 'Upper', ('a'):rep(65), 7 }) do
   check(select(2, messenger.section(name, { n = 1 })):find('name must hold 1 to 64 characters', 1, true) ~= nil,
@@ -500,33 +501,192 @@ finish(after_refusals, sync_output())
 do
   next_call('wait')
   local accepted = 0
-  for n = 1, 14 do
+  for n = 1, 13 do
     if messenger.section(('ext%02d'):format(n), { n = n }) == true then accepted = accepted + 1 end
   end
-  local fourteen = next_call('sync')
-  check(accepted == 14 and vim.tbl_count(input(fourteen).sections) == 14, 'section accepts 14 names')
-  finish(fourteen, sync_output())
+  local thirteen = next_call('sync')
+  check(accepted == 13 and vim.tbl_count(input(thirteen).sections) == 13, 'section accepts 13 names')
+  finish(thirteen, sync_output())
   local full_wait = next_call('wait')
-  local fifteenth, fifteenth_error = messenger.section('ext15', { n = 15 })
-  check(fifteenth == nil and fifteenth_error == 'this Neovim holds 14 sections already; the helper has 16 slots and uses two for sessions and machine',
-    'section refuses a 15th name with an error')
+  local fourteenth, fourteenth_error = messenger.section('ext14', { n = 14 })
+  check(fourteenth == nil and fourteenth_error == 'this Neovim holds 13 sections already; the helper has 16 slots and uses three for sessions, machine and stats',
+    'section refuses a 14th name with an error')
   settle()
-  check(not full_wait.killed and open('sync') == nil, 'a refused 15th name causes no sync')
-  check(messenger.section('ext14', { n = 140 }) == true, 'with 14 names stored, section accepts a new body for one of them')
+  check(not full_wait.killed and open('sync') == nil, 'a refused 14th name causes no sync')
+  check(messenger.section('ext13', { n = 130 }) == true, 'with 13 names stored, section accepts a new body for one of them')
   local replaced = next_call('sync')
-  check(vim.tbl_count(input(replaced).sections) == 14 and input(replaced).sections.ext14.n == 140 and input(replaced).sections.ext15 == nil,
-    'the sync after a refused 15th name carries the 14 stored sections')
+  check(vim.tbl_count(input(replaced).sections) == 13 and input(replaced).sections.ext13.n == 130 and input(replaced).sections.ext14 == nil,
+    'the sync after a refused 14th name carries the 13 stored sections')
   finish(replaced, sync_output())
   next_call('wait')
   messenger.section('ext01', nil)
-  check(messenger.section('ext15', { n = 15 }) == true, 'after one name is removed, section accepts another name')
+  check(messenger.section('ext14', { n = 14 }) == true, 'after one name is removed, section accepts another name')
   finish(next_call('sync'), sync_output())
   next_call('wait')
-  for n = 2, 15 do messenger.section(('ext%02d'):format(n), nil) end
+  for n = 2, 14 do messenger.section(('ext%02d'):format(n), nil) end
   local cleared = next_call('sync')
   check(input(cleared).sections == nil, 'removing every name leaves the sync input without sections')
   finish(cleared, sync_output())
 end
+do
+  next_call('wait')
+  local groups = require('straps.process_group')
+  local live = require('straps_messenger.live')
+  local real_roots, real_listener, listener = groups.roots, groups.on_roots_changed, nil
+  groups.on_roots_changed = function(callback)
+    listener = callback
+    real_listener(callback)
+  end
+  local parent, child = session('live parent'), session('live child')
+  vim.b[child].straps_parent = parent
+  local plain = vim.api.nvim_create_buf(false, true)
+  local roots = { { pid = 101, bufnr = parent }, { pid = 102, bufnr = child }, { pid = 103, bufnr = plain } }
+  groups.roots = function() return roots end
+  local file = ('%s/roots-%s.json'):format(helper_state, vim.g.straps_messenger_instance)
+  local function saved()
+    local ok, lines = pcall(vim.fn.readfile, file)
+    return ok and vim.json.decode(table.concat(lines)).roots or nil
+  end
+  local function resync(fields)
+    user('StrapsStatusChanged', { bufnr = parent, status = 'idle' })
+    finish(next_call('sync'), sync_output(fields))
+    next_call('wait')
+    settle()
+  end
+  resync()
+  check(open('live') == nil and saved() == nil, 'a sync result without live_ms starts no live process and writes no roots')
+  resync({ live_ms = 60000 })
+  local first = next_call('live')
+  check(first.opts.stdin == true and first.opts.timeout == nil and first.argv[3] == helper_state,
+    'live runs with an open input, no timeout and the state directory')
+  local thread = vim.b[parent].straps_messenger_thread_id
+  check(vim.deep_equal(saved(), { { pid = 101, thread = thread }, { pid = 102, thread = thread } }),
+    'the roots file names each session process, puts a child session under the listed parent and leaves out other buffers')
+  check(vim.uv.fs_stat(file).mode % 512 == 384, 'the roots file has mode 0600')
+  resync({ live_ms = 60000 })
+  check(count_of('live') == 1, 'a second live_ms starts no second live process')
+  roots = {}
+  local tracked = groups.track(vim.fn.getpid(), function() return false end, function() end, parent)
+  check(vim.wait(1000, function() return #saved() == 0 end, 5), 'a change of the processes during the lease rewrites the roots file')
+  tracked.close()
+  settle()
+  roots = { { pid = 104, bufnr = parent } }
+  finish(first, '{"status":"busy"}')
+  settle()
+  resync({ live_ms = 60000 })
+  check(count_of('live') == 2 and saved()[1].pid == 104, 'after busy the next live_ms starts live again')
+  finish(open('live'), '{"status":"ended"}')
+  settle()
+  check(count_of('live') == 2, 'live that ended without a renewal stays off until the next live_ms')
+  resync({ live_ms = 60000 })
+  check(count_of('live') == 3 and noted('Live machine data stopped') == 0, 'after ended the next live_ms starts live again without a notice')
+  resync({ live_ms = 60000 })
+  finish(open('live'), '{"status":"ended"}')
+  settle()
+  check(count_of('live') == 4, 'live that ends after a renewal starts again at once')
+  local loop_now, passed = vim.uv.now, 0
+  vim.uv.now = function() return loop_now() + passed end
+  finish(open('live'), '{"status":"failed","error":"relay slot write returned 401"}')
+  settle()
+  resync({ live_ms = 60000 })
+  check(count_of('live') == 4 and noted('Live machine data stopped: relay slot write returned 401') == 1, 'after failed live waits before it starts again')
+  passed = passed + live.retry_ms
+  resync({ live_ms = 60000 })
+  check(count_of('live') == 5, 'after the pause live starts again')
+  finish(open('live'), '{"status":"ended"}')
+  settle()
+  resync({ live_ms = 60000 })
+  finish(open('live'), '{"status":"failed","error":"relay slot write returned 401"}')
+  settle()
+  check(noted('Live machine data stopped: relay slot write returned 401') == 2, 'a failure that returns after live ended normally shows its notice again')
+  passed = passed + live.retry_ms
+  resync({ live_ms = 60000 })
+  finish(open('live'), '{"status":"failed","error":"relay slot write returned 401"}')
+  settle()
+  check(noted('Live machine data stopped: relay slot write returned 401') == 2, 'the same failure twice in a row shows one notice')
+  passed = passed + live.retry_ms
+  resync({ live_ms = 60000 })
+  finish(open('live'), 'broken', 1)
+  settle()
+  check(noted('Live machine data stopped: broken') == 1, 'a nonzero exit shows its error output')
+  passed = passed + live.retry_ms
+  resync({ live_ms = 60000 })
+  local killed = open('live')
+  killed.done = true
+  killed.exit({ code = 0, signal = 9 })
+  settle()
+  check(noted('Live machine data stopped: the helper exited with code 0 and signal 9') == 1, 'a live process that a signal ends shows the signal')
+  passed = passed + live.retry_ms
+  resync({ live_ms = 60000 })
+  finish(open('live'), '{}')
+  settle()
+  check(noted('Live machine data stopped: the helper returned an invalid result') == 1, 'an unknown live result shows a notice')
+  passed = passed + live.retry_ms
+  local test_system = vim.system
+  vim.system = function(argv, ...)
+    assert(argv[4] ~= 'live', 'no such program')
+    return test_system(argv, ...)
+  end
+  resync({ live_ms = 60000 })
+  vim.system = test_system
+  check(noted('Live machine data stopped: cannot start the helper') == 1, 'a helper that cannot start shows a notice')
+  passed = passed + live.retry_ms
+  resync({ live_ms = 40 })
+  check(vim.wait(1000, function() return saved() == nil end, 5), 'the roots file is deleted when the lease ends')
+  check(listener == nil, 'the end of the lease removes the process listener')
+  resync({ live_ms = 60000 })
+  local last = open('live')
+  live.stop_ms = 30
+  vim.fn.delete(file)
+  vim.fn.mkdir(file)
+  resync({ live_ms = 60000 })
+  resync({ live_ms = 60000 })
+  check(noted('Session processes not shared with the phone: cannot write ' .. file) == 1, 'a roots file that cannot be written shows one warning')
+  check(vim.fn.glob(file .. '.*.tmp') == '', 'a failed write of the roots file leaves no temporary file')
+  vim.fn.delete(file, 'd')
+  resync({ live_ms = 60000 })
+  vim.fn.delete(file)
+  vim.fn.mkdir(file)
+  resync({ live_ms = 60000 })
+  check(noted('Session processes not shared with the phone: cannot write ' .. file) == 2, 'a write failure after a recovery shows the warning again')
+  vim.fn.delete(file, 'd')
+  resync({ live_ms = 60000 })
+  check(count_of('live') == 11 and saved() ~= nil, 'a new live_ms writes the roots again and keeps the running live process')
+  vim.api.nvim_create_autocmd('User', { pattern = 'LiveTestStop', once = true, callback = function() setup({ inbound_sessions = false }) end })
+  user('LiveTestStop')
+  check(last.closed == true and not last.killed and saved() == nil, 'setup without inbound_sessions closes the input of live and deletes the roots file')
+  local signal
+  function last.kill(_, number) signal = number end
+  check(vim.wait(1000, function() return signal == 15 end, 5), 'a live process that does not end after its input closes gets SIGTERM')
+  live.stop_ms = 3000
+  finish(last, '{"status":"ended"}')
+  close_all()
+  setup()
+  finish(next_call('inbox'), '[]')
+  finish(next_call('sync'), sync_output({ live_ms = 60000 }))
+  local leaving = next_call('live')
+  unpair()
+  finish(next_call('wait'), 'gone', 1)
+  check(vim.wait(1000, function() return leaving.closed == true and saved() == nil end, 5), 'a lost pairing closes the input of live and deletes the roots file')
+  leaving.done = true
+  close_all()
+  pair()
+  setup()
+  finish(next_call('inbox'), '[]')
+  groups.roots, groups.on_roots_changed = nil, nil
+  finish(next_call('sync'), sync_output({ live_ms = 60000 }))
+  local without = next_call('live')
+  check(without ~= nil and saved() == nil, 'with a Straps that lists no processes live runs without a roots file')
+  without.done = true
+  groups.roots, groups.on_roots_changed = real_roots, real_listener
+  vim.uv.now = loop_now
+  for _, buf in ipairs({ parent, child, plain }) do vim.api.nvim_buf_delete(buf, { force = true }) end
+  close_all()
+  setup()
+  finish(next_call('inbox'), '[]')
+  finish(next_call('sync'), sync_output())
+end
+
 
 do
   next_call('wait')
@@ -823,6 +983,11 @@ vim.cmd('MessengerWatch')
 settle()
 check(count_of('inbox') == inboxes, 'a trigger while active starts no second watch')
 finish(next_call('inbox'), '[]')
+finish(next_call('sync'), sync_output({ live_ms = 60000 }))
+calls.exiting_live = next_call('live')
+calls.roots_path = ('%s/roots-%s.json'):format(helper_state, vim.g.straps_messenger_instance)
+assert(vim.uv.fs_stat(calls.roots_path), 'the roots file was not written')
+messenger.section('exit', { n = 1 })
 local exiting = next_call('sync')
 local leaving = #calls
 vim.api.nvim_exec_autocmds('VimLeavePre', { group = 'straps_messenger.inbound' })
@@ -830,7 +995,12 @@ check(#calls == leaving + 1 and calls[#calls].command == 'sync' and input(calls[
 check(exiting.waited ~= nil and exiting.waited.calls == leaving and exiting.waited.timeout == 1000,
   'VimLeavePre waits at most one second for the sync in flight to end, before it starts the leave')
 check(calls[#calls].waited ~= nil and calls[#calls].waited.timeout == 3000, 'VimLeavePre waits at most three seconds for the leave')
+check(calls.exiting_live.closed == true and not vim.uv.fs_stat(calls.roots_path), 'VimLeavePre closes the input of live and deletes the roots file')
+calls.exiting_live.done = true
 finish(exiting, sync_output())
+next_call('wait')
+messenger.section('exit', nil)
+finish(next_call('sync'), sync_output())
 
 unpair()
 finish(next_call('wait'), 'fake failure', 7)
@@ -849,10 +1019,16 @@ pair()
 vim.api.nvim_exec_autocmds('FocusGained', {})
 finish(next_call('inbox'), '[]')
 check(messenger.status() == 'running', 'FocusGained activates after pairing')
+finish(next_call('sync'), sync_output({ live_ms = 60000 }))
+calls.old_live = next_call('live')
+messenger.section('old', { n = 1 })
 local old = next_call('sync')
 finish(old, 'straps-message-client: unknown command', 1)
 settle()
 check(messenger.status() == 'helper_too_old' and noted('need a straps-message-client with the sync command') == 1, 'helper_too_old notifies')
+check(calls.old_live.closed == true and not vim.uv.fs_stat(calls.roots_path), 'helper_too_old closes the input of live and deletes the roots file')
+calls.old_live.done = true
+messenger.section('old', nil)
 check(inbound_autocmds('VimLeavePre') == 0 and open('wait') == nil, 'helper_too_old stops the watch when watch is false')
 vim.api.nvim_exec_autocmds('FocusGained', {})
 settle()

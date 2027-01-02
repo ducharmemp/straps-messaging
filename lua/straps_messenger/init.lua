@@ -1,6 +1,7 @@
 local M = {}
 local config
 local mirror
+local live
 local limit = 1024 * 1024
 local text_limit = 65536
 local received_text_limit = 8192
@@ -21,7 +22,7 @@ local more_limit = 16
 local session_limit = 64
 local title_limit = 256
 local section_limit = 2048
-local section_names = 14
+local section_names = 13
 local depth_limit = 32
 local sync_exit_ms = 1000
 local leave_ms = 3000
@@ -349,6 +350,20 @@ local function top_sessions()
   return found
 end
 
+local function process_thread(buf)
+  local seen = {}
+  while vim.api.nvim_buf_is_valid(buf) and not config.session_sync and vim.b[buf].straps_parent ~= nil and not seen[buf] do
+    seen[buf] = true
+    buf = vim.b[buf].straps_parent
+  end
+  if vim.api.nvim_buf_is_loaded(buf) and vim.b[buf].straps_session == true then return thread_id(buf) end
+end
+
+local function stop_live()
+  if live then live.stop() end
+  live = nil
+end
+
 local function session_of(thread)
   for _, buf in ipairs(top_sessions()) do
     if vim.b[buf].straps_messenger_thread_id == thread then return buf end
@@ -606,6 +621,10 @@ local function handle_sync(result)
     local record = type(item) == 'table' and type(item.record) == 'table' and item.record or {}
     undelivered(record.thread, nil, type(item) == 'table' and item.reason or nil, record.type == 'session.answer')
   end
+  if result.live_ms ~= nil then
+    live = live or require('straps_messenger.live').new(config, instance(), process_thread, warn)
+    live.synced(result.live_ms)
+  end
 end
 
 local function begin_sync()
@@ -694,6 +713,7 @@ end
 
 local function deactivate()
   stop_watch()
+  stop_live()
   inbound.state = 'inactive'
   drop_leave_autocmd()
   start_timer()
@@ -766,6 +786,7 @@ local function start_watch(settings)
   end
   local function too_old(next)
     inbound.too_old, inbound.state = true, 'inactive'
+    stop_live()
     drop_leave_autocmd()
     watch.sync = false
     notify('Phone sessions need a straps-message-client with the sync command, built from the same'
@@ -875,7 +896,10 @@ activate = function()
   cancel_leaves(settings)
   stop_timer()
   inbound.leave_autocmd = vim.api.nvim_create_autocmd('VimLeavePre', {
-    group = inbound_group, callback = function() leave_now(settings) end,
+    group = inbound_group, callback = function()
+      stop_live()
+      leave_now(settings)
+    end,
   })
   stop_watch()
   watch.sync = true
@@ -927,6 +951,7 @@ function M.emit(buf, record_type, body)
   if vim.startswith(record_type, 'session.') or record_type == 'note' or vim.startswith(record_type, 'note.') then
     return nil, 'the session and note types belong to straps-messenger'
   end
+  if record_type == 'machine.watch' then return nil, 'only the phone sends machine.watch' end
   local object, reason = json_object(body)
   if not object then return nil, 'body ' .. reason end
   if not valid_utf8(reason) then return nil, 'body holds text that is not valid UTF-8' end
@@ -941,7 +966,9 @@ end
 function M.section(name, body)
   if not (config and config.inbound_sessions) then return nil, 'inbound_sessions is off' end
   if not valid_type(name) then return nil, 'name ' .. type_rule end
-  if name == 'sessions' or name == 'machine' then return nil, 'the sessions and machine sections belong to straps-messenger' end
+  if name == 'sessions' or name == 'machine' or name == 'stats' then
+    return nil, 'the sessions, machine and stats sections belong to straps-messenger'
+  end
   local object, encoded
   if body ~= nil then
     object, encoded = json_object(body)
@@ -949,7 +976,7 @@ function M.section(name, body)
     if #encoded > section_limit then return nil, 'body exceeds 2,048 encoded bytes' end
     if not valid_utf8(encoded) then return nil, 'body holds text that is not valid UTF-8' end
     if sections[name] == nil and vim.tbl_count(sections) >= section_names then
-      return nil, 'this Neovim holds 14 sections already; the helper has 16 slots and uses two for sessions and machine'
+      return nil, 'this Neovim holds 13 sections already; the helper has 16 slots and uses three for sessions, machine and stats'
     end
   end
   sections[name] = object
@@ -1006,6 +1033,7 @@ function M.setup(opts)
   vim.api.nvim_clear_autocmds({ group = inbound_group })
   inbound = { state = 'inactive', too_old = false }
   stop_watch()
+  stop_live()
   if was_active and (not config.inbound_sessions or previous.helper ~= config.helper or previous.state ~= config.state) then
     leave(previous)
   end

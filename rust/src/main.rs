@@ -1,5 +1,6 @@
 #[cfg(test)]
 mod cli_tests;
+mod live;
 
 use fs2::FileExt;
 use openssl::sha::sha256;
@@ -499,6 +500,41 @@ fn open_private(path: &Path) -> Result<File> {
     Ok(file)
 }
 
+fn read_private(path: &Path, limit: u64) -> Result<Vec<u8>> {
+    private(path, false)?;
+    let mut bytes = Vec::new();
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)?
+        .take(limit + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err("state exceeds size bound".into());
+    }
+    Ok(bytes)
+}
+
+fn replace_private(dir: &Path, name: &str, bytes: &[u8]) -> Result<()> {
+    let stem = name.trim_end_matches(".json");
+    let temp = dir.join(format!(".{stem}-{}", random(16)?));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&temp)?;
+    let replaced = file
+        .write_all(bytes)
+        .and_then(|()| file.sync_all())
+        .and_then(|()| fs::rename(&temp, dir.join(name)));
+    if let Err(error) = replaced {
+        let _ = fs::remove_file(&temp);
+        return Err(error.into());
+    }
+    Ok(())
+}
+
 impl Store {
     fn open(dir: &Path) -> Result<Self> {
         match fs::DirBuilder::new().mode(0o700).create(dir) {
@@ -517,18 +553,7 @@ impl Store {
     }
 
     fn load(&self) -> Result<State> {
-        let path = self.dir.join("state.json");
-        private(&path, false)?;
-        let mut bytes = Vec::new();
-        OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(path)?
-            .take(STATE_LIMIT + 1)
-            .read_to_end(&mut bytes)?;
-        if bytes.len() as u64 > STATE_LIMIT {
-            return Err("state exceeds size bound".into());
-        }
+        let bytes = read_private(&self.dir.join("state.json"), STATE_LIMIT)?;
         let versioned: Versioned = serde_json::from_slice(&bytes)?;
         if versioned.version.is_some() {
             let state: State = serde_json::from_slice(&bytes)?;
@@ -572,21 +597,7 @@ impl Save for Store {
         if bytes.len() as u64 > STATE_LIMIT {
             return Err("state exceeds size bound".into());
         }
-        let temp = self.dir.join(format!(".state-{}", random(16)?));
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&temp)?;
-        let replaced = file
-            .write_all(&bytes)
-            .and_then(|()| file.sync_all())
-            .and_then(|()| fs::rename(&temp, self.dir.join("state.json")));
-        if let Err(error) = replaced {
-            let _ = fs::remove_file(&temp);
-            return Err(error.into());
-        }
+        replace_private(&self.dir, "state.json", &bytes)?;
         self.sync_dir()
     }
 }
@@ -784,7 +795,9 @@ fn send_input(bytes: &[u8], pairing: &Pairing, now_ms: u64) -> Result<Vec<serde_
     let mut ids = HashSet::new();
     let mut list = Vec::new();
     for input in inputs {
-        if refused.contains(&input.kind.as_str()) {
+        if refused.contains(&input.kind.as_str())
+            || pairing.role == "editor" && input.kind == live::WATCH
+        {
             return Err(rejected(format!(
                 "the {} role does not send {}",
                 pairing.role, input.kind
@@ -1028,6 +1041,7 @@ impl Inbox {
 
 fn receive(store: &Store, state: &mut State, relay: &mut impl Relay) -> Result<serde_json::Value> {
     let key = key_from_hex(&state.pairing.receive.key)?;
+    let editor = state.pairing.role == "editor";
     let mut inbox: Option<Inbox> = None;
     for _ in 0..MAX_BATCHES {
         let heads = relay.batch()?;
@@ -1052,7 +1066,9 @@ fn receive(store: &Store, state: &mut State, relay: &mut impl Relay) -> Result<s
                 continue;
             };
             if chunk.seq <= state.seq {
-                state.stale_seq = state.stale_seq.saturating_add(1);
+                if !(editor && live::only_watches(&chunk)) {
+                    state.stale_seq = state.stale_seq.saturating_add(1);
+                }
                 continue;
             }
             state.seq = chunk.seq;
@@ -1065,6 +1081,10 @@ fn receive(store: &Store, state: &mut State, relay: &mut impl Relay) -> Result<s
                 continue;
             };
             for record in list {
+                if editor && record_type(&record) == live::WATCH {
+                    live::watched(&store.dir, sent_at, now_ms()?);
+                    continue;
+                }
                 known.keep(state, record, sent_at)?;
             }
         }
@@ -1305,10 +1325,20 @@ fn merge(instances: &[Instance]) -> Merge {
     Merge { kept, owners, cut }
 }
 
+fn slot_number(state: &State, name: &str) -> Option<u64> {
+    state
+        .slots
+        .get(name)
+        .map(|slot| slot.n)
+        .or_else(|| (0..SLOTS).find(|n| state.slots.values().all(|slot| slot.n != *n)))
+}
+
 struct Local<'a> {
     now_ms: u64,
     host: &'a str,
     stat: &'a dyn Fn(i32) -> Option<String>,
+    system: serde_json::Value,
+    lease_ms: Option<u64>,
 }
 
 struct Registration {
@@ -1369,6 +1399,10 @@ fn sync_input(bytes: &[u8]) -> Result<Registration> {
     let mut sections = BTreeMap::new();
     let mut refused = Vec::new();
     for (name, body) in supplied {
+        if name == live::STATS {
+            refused.push((name, "the name belongs to the helper".to_owned()));
+            continue;
+        }
         if !valid_type(&name) || name == "sessions" || name == "machine" {
             return Err(format!("sync section name {name:?} is not allowed").into());
         }
@@ -1520,20 +1554,24 @@ fn sections(state: &State, merged: &Merge, local: &Local) -> Result<Vec<(String,
             })
         })
         .collect();
+    let machine = object(serde_json::json!({
+        "host": local.host,
+        "instances": instances,
+        "system": local.system,
+        "live": true,
+    }));
     let mut list = vec![
         (
             "sessions".to_owned(),
             sessions_body(&merged.kept, merged.cut.len(), local.now_ms)?,
         ),
-        (
-            "machine".to_owned(),
-            object(serde_json::json!({"host": local.host, "instances": instances})),
-        ),
+        ("machine".to_owned(), machine),
     ];
     let names: BTreeSet<&String> = state
         .instances
         .iter()
         .flat_map(|instance| instance.sections.keys())
+        .filter(|name| *name != live::STATS)
         .collect();
     for name in names {
         let entries: Vec<serde_json::Value> = state
@@ -1706,8 +1744,7 @@ fn write_slots(
                 report.held_ms = Some(report.held_ms.map_or(wait, |held| held.min(wait)));
                 continue;
             }
-            let free = (0..SLOTS).find(|n| state.slots.values().all(|slot| slot.n != *n));
-            let Some(n) = existing.map(|slot| slot.n).or(free) else {
+            let Some(n) = slot_number(state, &name) else {
                 report.section_errors.push(serde_json::json!({
                     "name": name,
                     "error": format!("all {SLOTS} slots hold other sections"),
@@ -1923,6 +1960,22 @@ fn sync(
     output["dropped"] = state.dropped.into();
     output["reservations_left"] = (LIMIT - state.reservations).into();
     section_errors.extend(report.section_errors);
+    if let Some(left) = local.lease_ms
+        && !unsupported(state, now_ms)
+    {
+        let refusal = if live::affordable(state) == 0 {
+            Some("10 percent of the send reservations or fewer remain".to_owned())
+        } else if slot_number(state, live::STATS).is_none() {
+            Some(format!("all {SLOTS} slots hold other sections"))
+        } else {
+            None
+        };
+        if let Some(error) = refusal {
+            section_errors.push(serde_json::json!({"name": live::STATS, "error": error}));
+        } else {
+            output["live_ms"] = left.into();
+        }
+    }
     output["section_errors"] = section_errors.into();
     output["sections_checked"] = report.checked.into();
     output["more"] = more.into();
@@ -1956,7 +2009,7 @@ fn inbox_offset(value: &str) -> Result<usize> {
 
 fn run(args: &[String]) -> Result<serde_json::Value> {
     if args.len() < 3 || args[0] != "--state" {
-        return Err("usage: straps-message-client --state DIR init|send|retry|receive|sync|wait|inbox [OFFSET]|reply ID|provision ORIGIN LISTEN|pair ORIGIN LABEL".into());
+        return Err("usage: straps-message-client --state DIR init|send|retry|receive|sync|live|wait|inbox [OFFSET]|reply ID|provision ORIGIN LISTEN|pair ORIGIN LABEL".into());
     }
     if args[2] == "provision" && args.len() == 5 {
         return provision(&args[3], &args[4]);
@@ -1995,12 +2048,15 @@ fn run(args: &[String]) -> Result<serde_json::Value> {
         ("reply", _) => {
             return Err("reply requires one 32-character lowercase hexadecimal ID".into());
         }
-        ("init" | "send" | "retry" | "receive" | "sync" | "wait" | "inbox", []) => 0,
+        ("init" | "send" | "retry" | "receive" | "sync" | "live" | "wait" | "inbox", []) => 0,
         (_, []) => return Err("unknown command".into()),
         _ => return Err("unexpected arguments".into()),
     };
     if cmd == "wait" {
         return wait(Path::new(&args[1]), |pairing| Http::new(pairing)?.wait());
+    }
+    if cmd == "live" {
+        return live::command(Path::new(&args[1]));
     }
     let bytes = if matches!(cmd, "init" | "send" | "retry" | "sync") {
         input(cmd)?
@@ -2034,10 +2090,13 @@ fn run(args: &[String]) -> Result<serde_json::Value> {
         "receive" => receive(&store, &mut state, &mut http),
         "send" => send(&store, &mut state, &mut http, &bytes, now_ms()?),
         _ => {
+            let now = now_ms()?;
             let local = Local {
-                now_ms: now_ms()?,
+                now_ms: now,
                 host: &host_name(),
                 stat: &proc_stat,
+                system: live::describe(&store.dir),
+                lease_ms: live::lease_left(&store.dir, now),
             };
             sync(&store, &mut state, &mut http, &bytes, &local)
         }

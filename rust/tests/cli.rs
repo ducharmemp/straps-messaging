@@ -283,3 +283,77 @@ fn wait_releases_state_lock_while_waiting() {
     assert!(unlocked, "{stderr}");
     assert!(running, "{stderr}");
 }
+
+#[test]
+fn sync_reports_the_live_period_and_live_runs() {
+    let (temp, bin, state) = temp_state("live");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = format!(
+        "https://127.0.0.1:{}",
+        listener.local_addr().unwrap().port()
+    );
+    init(bin, &state, &provision(bin, &state, &origin)["editor"]);
+    let lease = state.join("live-lease");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&lease)
+        .unwrap()
+        .write_all((now + 59_000).to_string().as_bytes())
+        .unwrap();
+    let start = |command: &str| {
+        Command::new(bin)
+            .arg("--state")
+            .arg(&state)
+            .arg(command)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let result = |child: std::process::Child| {
+        let output = child.wait_with_output().unwrap();
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
+    };
+    listener.set_nonblocking(true).unwrap();
+    let refuse_until_exit = |child: &mut std::process::Child, connected: &dyn Fn()| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(50);
+        while child.try_wait().unwrap().is_none() && std::time::Instant::now() < deadline {
+            if listener.accept().is_ok() {
+                connected();
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let input =
+        serde_json::json!({"instance": "a".repeat(32), "pid": std::process::id(), "sessions": []});
+    let mut sync = start("sync");
+    sync.stdin
+        .take()
+        .unwrap()
+        .write_all(input.to_string().as_bytes())
+        .unwrap();
+    refuse_until_exit(&mut sync, &|| ());
+    let synced = result(sync);
+    let mut live = start("live");
+    let open = live.stdin.take();
+    refuse_until_exit(&mut live, &|| {
+        let _ = fs::remove_file(&lease);
+    });
+    drop(open);
+    let live = result(live);
+    fs::remove_dir_all(temp).unwrap();
+    assert_eq!(synced["slots"], "failed", "{synced}");
+    assert!(
+        synced["live_ms"]
+            .as_u64()
+            .is_some_and(|left| (1..=59_000).contains(&left)),
+        "{synced}"
+    );
+    assert_eq!(live["status"], "failed", "{live}");
+}

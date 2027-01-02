@@ -334,15 +334,23 @@ inbound_sessions (boolean, default false; `session_sync` turns it on)
         result the loop runs the helper's `sync` command. `sync` publishes
         this machine's state to relay slots as sections: `sessions` (the
         session list, with each session's status), `machine` (the host
-        name, and each Neovim's instance ID, working directory and session
-        count) and each section that another extension supplies
+        name, the operating system, the processor and memory, and each
+        Neovim's instance ID, working directory and session count) and each
+        section that another extension supplies
         (|straps_messenger.section()|). The helper writes a section when its
         content changed, at most once per 5 seconds per section, except
         when a Neovim removes its registration (see Limitations). It touches
         the `machine` slot every 60 seconds, and the phone reads from that
-        slot's age how long ago the editor last ran `sync`. `sync` also
-        hands out phone messages for this Neovim's sessions. A phone message
-        reaches its session within one wait (about 8 seconds) of arriving.
+        slot's age how long ago the editor last ran `sync`. While the phone's
+        Machines tab is open, `sync` reports the remaining live period, and
+        one Neovim runs the helper's `live` command, which writes the section
+        `stats` every 2 seconds with the machine's current use and the
+        processes that sessions started. `live` stops within about 60 seconds
+        after the tab closes, and when Neovim exits. A relay that delays the
+        phone's requests can extend the 60 seconds to about 6 minutes.
+        `sync` also hands out phone messages for this Neovim's sessions. A
+        phone message reaches its session within one wait (about 8 seconds)
+        of arriving.
         When the relay or helper cannot wait, Neovim receives and runs
         `sync` every 60 seconds.
 
@@ -430,8 +438,10 @@ inbound_sessions (boolean, default false; `session_sync` turns it on)
           status or open requests writes the `sessions` section, and so
           does each request that opens, also one that closes before the
           next `sync`; a `sync` without such a change uses no reservation
-          for it. Neovim warns when under 10 percent remain. When they run
-          out, pair again.
+          for it. While the phone's Machines tab is open, each sample uses
+          one, 1,800 per hour, and a `live` run that stops early uses up to
+          29 more. Neovim warns when under 10 percent remain, and live
+          machine data stops then. When they run out, pair again.
         - An agent that can run Lua in Neovim can call `steering.deliver` and
           so act as the phone. A process that can write the state directory,
           or run the helper against it, can do the same: it can add a record
@@ -477,7 +487,8 @@ require('straps_messenger').emit({buf}, {type}, {body})
         `session.info`, and once a `sync` has registered the session. With
         nil as {buf}, the record carries no `thread`. {type} holds 1 to 64
         characters from a-z, 0-9, ".", "_" and "-". The call refuses a
-        {type} that starts with "session." or "note." or equals "note", a
+        {type} that starts with "session." or "note." or equals "note" or
+        "machine.watch", a
         {body} with text that is not valid UTF-8, and a record over 524,288
         encoded bytes. It returns the record's `id`, or nil and an error
         text. When the helper refuses the record at send time, Neovim drops
@@ -490,9 +501,9 @@ require('straps_messenger').section({name}, {body})
         |straps-messenger-inbound_sessions| on. The helper publishes the
         section as `{"instances":[{"id","body"}]}`, with one entry for each
         Neovim that supplied a body. {name} follows the {type} character
-        rule and must not be "sessions" or "machine". {body} is a table
-        whose keys are all strings; an empty table is an empty object. Each
-        table inside it has either string keys only or the keys 1 to n
+        rule and must not be "sessions", "machine" or "stats". {body} is a
+        table whose keys are all strings; an empty table is an empty object.
+        Each table inside it has either string keys only or the keys 1 to n
         without holes. Tables nest at most 32 levels, counting {body}. The
         JSON encoding holds at most 2,048 bytes and valid UTF-8 text. The
         call returns nil and an error text for a {body} that breaks a rule.
@@ -503,10 +514,10 @@ require('straps_messenger').section({name}, {body})
         ..." (|straps-messenger-troubleshooting|). A nil
         {body} removes the section. The call returns true, or nil and an
         error text. A stored body lasts until Neovim exits. One Neovim
-        holds at most 14 names: the helper has 16 slots per pair and uses
-        two for `sessions` and `machine`. The call returns an error for a
-        15th name. The names of every Neovim that shares the state
-        directory use the same 14 slots, and a name keeps its slot for 7
+        holds at most 13 names: the helper has 16 slots per pair and uses
+        three for `sessions`, `machine` and `stats`. The call returns an
+        error for a 14th name. The names of every Neovim that shares the
+        state directory use the same slots, and a name keeps its slot for 7
         days after its last write; a name that finds no free slot appears
         in "Section NAME not published: ..."
         (|straps-messenger-troubleshooting|).
@@ -542,6 +553,9 @@ What the relay can read:
   per failure up to 15 minutes, and tries once an hour while the relay does
   not support slots. The padding
   hides most of a section's length.
+- While the phone's Machines tab is open, one slot write about every 2
+  seconds, and reads at the same rate, so the relay learns when someone
+  views the machine.
 - During pairing: the slot ID, `SHA-256(W)`, `W` and the commitment `c`,
   which derive from the pairing code or the machine's secret nonce, plus
   public keys, ciphertext and authentication tags. Each code-derived value
@@ -565,20 +579,27 @@ answers to agent questions to the session's provider.
 What the sections send: with `inbound_sessions` on, the following leave the
 machine encrypted, at the times described above, and the phone decrypts
 them: the title, `thread` and status of every listed session; the machine's
-host name; and, for each running Neovim, its instance ID, its working
-directory (cut to 256 bytes) and its session count. With `session_sync` on,
-each subagent's parent and the request IDs of each session's open requests
-travel too. A body that another extension passes to `section()` or `emit()`
-travels the same way. Straps sends ordinary phone chat to the session's
-provider as text you typed. Anyone holding the paired phone can start and
-steer your sessions. Only the request controls can answer a permission
-prompt.
+host name, operating system, kernel, architecture, processor, core count,
+memory size and boot time; and, for each running Neovim, its instance ID, its
+working directory (cut to 256 bytes) and its session count. With
+`session_sync` on, each subagent's parent and the request IDs of each
+session's open requests travel too. While the phone's Machines tab is open,
+the machine's processor, memory, swap, load and network use travel every 2
+seconds, with the process ID, the name, the processor use and the memory use
+of each process that a session's command started. Command arguments and other
+processes do not travel. A body that another extension passes to `section()`
+or `emit()` travels the same way. Straps sends ordinary phone chat to the
+session's provider as text you typed. Anyone holding the paired phone can
+start and steer your sessions. Only the request controls can answer a
+permission prompt.
 
 What stays on the machine: the state directory holds the keys, the plaintext
 of received records, the envelopes that the relay has not accepted yet and,
 with `inbound_sessions` on, what each running Neovim registered (its
 sessions with their titles, thread IDs and statuses, its working directory
-and its sections), with mode 0700 and files with mode 0600. The helper does
+and its sections). While the Machines tab is open it also holds the process
+IDs of the commands that sessions run. The directory has mode 0700 and its
+files have mode 0600. The helper does
 not encrypt it at rest; protect it with your account and disk encryption.
 
 Static keys give no forward secrecy. The full protocol, including what the
@@ -839,6 +860,7 @@ message that starts with "straps: ".
         helper's error. The helper starts the slot backoff: it retries
         after 30 seconds, doubling per consecutive failure up to 15
         minutes, and only a section write that the relay accepts ends it.
+        Live machine data ignores this backoff and does not change it.
         The slot backoff does not delay messages: the helper keeps
         submitting queued envelopes, and phone messages keep arriving. An
         error that starts with "pending submission failed:" means that the
@@ -848,13 +870,27 @@ message that starts with "straps: ".
         that says the send reservations are used up does not clear with
         retries: pair again (|straps-messenger-requirements|).
 
+"Live machine data stopped: REASON"
+        The helper's `live` command failed, so the phone's Machines tab gets
+        no new samples. The extension tries again after 30 seconds, while the
+        tab stays open. "relay slot write returned 401" means that the relay
+        refused this pair's credentials.
+
+"Session processes not shared with the phone: cannot write PATH"
+        Neovim could not write the file that lists session processes for the
+        helper, so the Machines tab shows none for this Neovim. Check the
+        permissions and the free space of the state directory.
+
 "Section NAME not published: ERROR"
         The helper did not publish the section NAME that an extension set
-        with `section()`. It published the other sections and the session
+        with `section()`, or `stats`, the live machine data for the phone's
+        Machines tab. It published the other sections and the session
         list. "all 16 slots hold other sections": the pair's 16 slots are
         in use by the sections of other Neovims that share the state
         directory, or by names whose last write is less than 7 days old.
-        "body exceeds 2048 bytes": the body passes the limit in the
+        "10 percent of the send reservations or fewer remain" appears for
+        `stats` only: pair again to get live machine data. "body exceeds
+        2048 bytes": the body passes the limit in the
         helper's JSON encoding. "body is not an object": the body did not
         encode as a JSON object. Neovim reports each section once, and
         again when its error changes or returns after a `sync` without it.
@@ -864,7 +900,8 @@ message that starts with "straps: ".
 
 "N send reservations of 1,048,576 left for this pair. ..."
         Under 10 percent of the pair's send reservations remain. Each sent
-        chunk and each section write uses one. Pair again
+        chunk and each section write uses one. Live machine data on the phone
+        stops at 10 percent. Pair again
         (|straps-messenger-requirements|) before they run out.
 
 "The relay does not support slots, ..."
@@ -891,6 +928,11 @@ keeps the pairs and the helper's inbox. It drops the envelopes that were
 pending on either device and the phone's history. The helper drops an
 envelope that was queued in an earlier format at its first receive, and
 Neovim reports "N phone envelopes dropped, because ...".
+
+The Machines tab of the phone apps needs the helper, this extension and
+Straps from the release that added it, or a later one. Restart every Neovim
+on the machine after the update, and use one helper version per state
+directory.
 
 Sync trusts the existing pair and assigns each live session a new
 conversation.
